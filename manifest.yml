@@ -1,0 +1,38 @@
+modules:
+  jira:globalPage:
+    - key: diffluent-phase1a-page
+      resource: phase1a-ui
+      resolver:
+        function: phase1a-resolver
+      title: Diffluent Phase 1A Spike
+  rovo:agent:
+    - key: diffluent-phase1a-agent
+      name: Diffluent Phase 1A Agent
+      description: Minimal Rovo agent for Phase 1A feasibility spike.
+      prompt: You are the Diffluent Phase 1A feasibility agent. Invoke the ping-action when asked.
+      actions:
+        - ping-action
+  action:
+    - key: ping-action
+      name: Ping Diffluent
+      function: rovo-ping-fn
+      actionVerb: GET
+      description: Verifies Rovo action invocation in Phase 1A.
+  function:
+    - key: phase1a-resolver
+      handler: index.handler
+    - key: rovo-ping-fn
+      handler: index.rovoPing
+resources:
+  - key: phase1a-ui
+    path: frontend/dist
+permissions:
+  scopes:
+    - read:jira-user
+    - read:jira-work
+    - write:jira-work
+    - storage:app
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/00000000-0000-0000-0000-000000000000
