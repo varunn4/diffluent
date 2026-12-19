@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Diffluent — Beyond data. Towards decisions.</title>
+    <!--
+      Ribbon Logic V1.0 typography: Playfair Display (headings) and Inter (body). The app declares no
+      external font egress, so these faces are used when available and fall back to Georgia and the
+      system UI face otherwise. Bundling the font files (no egress) is tracked in docs/live-verification.md.
+    -->
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div>
+        <div class="brand-title">Diffluent</div>
+        <div class="brand-tag">Beyond data. Towards decisions. Intelligence in flow.</div>
+      </div>
+      <div id="nav" role="navigation"></div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div>
+          <h1 id="decision-heading">Command Centre</h1>
+          <div class="muted">Every stage, figure and status below comes from the backend.</div>
+        </div>
+        <span class="pill" id="stage-pill">Loading…</span>
+      </header>
+
+      <form class="context-bar" id="ctx-form" aria-label="Decision context">
+        <label for="ctx-decisionId">Decision id<input id="ctx-decisionId" autocomplete="off" /></label>
+        <label for="ctx-decisionVersion">Version<input id="ctx-decisionVersion" inputmode="numeric" autocomplete="off" size="6" /></label>
+        <label for="ctx-snapshotId">Snapshot id<input id="ctx-snapshotId" autocomplete="off" /></label>
+        <button class="primary" type="button" id="ctx-apply">Apply</button>
+        <button class="secondary" type="button" id="ctx-clear">Clear</button>
+        <span class="muted" id="ctx-error" role="status"></span>
+        <span class="muted">Pick ids with “Use” on any list; forms fill from here.</span>
+      </form>
+
+      <section aria-label="Decision Ribbon"><div class="ribbon" id="ribbon"></div></section>
+
+      <section id="home" class="cards" aria-label="Command Centre">
+        <div class="card rovo">
+          <h3>Rovo requests</h3>
+          <div id="card-rovo">Loading…</div>
+          <button class="link" type="button" id="open-rovo">Review requests</button>
+        </div>
+        <div class="card">
+          <h3>Snapshot &amp; coverage</h3>
+          <div id="card-coverage">Loading…</div>
+          <div id="card-missing" class="muted"></div>
+        </div>
+        <div class="card">
+          <h3>Decision confidence</h3>
+          <div id="card-confidence">Loading…</div>
+        </div>
+        <div class="card">
+          <h3>Maker–checker &amp; audit</h3>
+          <div id="card-governance">Loading…</div>
+        </div>
+      </section>
+
+      <section id="group-panel" hidden></section>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

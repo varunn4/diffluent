@@ -38,3 +38,41 @@ export interface CalculationMetadata {
   readonly assumptions: readonly string[];
   readonly missingInformation: readonly string[];
 }
+
+import { ErrorCode } from './errors';
+
+export interface ValidationIssue {
+  readonly field: string;
+  readonly message: string;
+  readonly code?: string;
+}
+
+/**
+ * Common protocol from Master Specification V0.1 (p. 5).
+ */
+export type Result<T> =
+  | {
+      readonly ok: true;
+      readonly data: T;
+      readonly version: number;
+      readonly traceId: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: ErrorCode;
+      readonly issues: readonly ValidationIssue[];
+      readonly traceId: string;
+    };
+
+/**
+ * Common record envelope from Master Specification V0.1 (pp. 10–21).
+ */
+export interface RecordEnvelope {
+  readonly tenantId: string;
+  readonly id: string;
+  readonly schemaVersion: number;
+  readonly recordVersion: number;
+  readonly createdAt: string; // ISO 8601
+  readonly actorId: string;
+  readonly sourceRef: string;
+}

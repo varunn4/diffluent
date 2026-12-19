@@ -1,9 +1,37 @@
+# Dependencies & build outputs
 node_modules/
 dist/
 build/
 frontend/dist/
+*.tsbuildinfo
+
+# Forge local state
+.forge/
+.forgerc*
+
+# Local archive (preserved locally, excluded from GitHub)
+_archive/
+
+# Environment & secrets
 .env
-.env.local
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs, coverage & temp files
 *.log
+npm-debug.log*
 coverage/
+.nyc_output/
+tmp/
+temp/
+*.tmp
+
+# OS & editor files
 .DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
