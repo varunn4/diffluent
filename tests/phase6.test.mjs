@@ -100,4 +100,22 @@ test('Phase 6 M26 & M27: idempotent Jira outbox reconciliation & RibbonView deri
   assert.equal(view.data.ribbonNodes.length, 6);
   assert.ok(view.data.confidenceLabel.includes('Unavailable'));
   assert.equal(view.data.ribbonNodes.find((n) => n.id === 'APPROVAL')?.status, 'REWORK');
+
+  const rejView = buildCommandCentreView(maker, { snapshot: null, decision: null, lifecycleStage: 'REJECTED' });
+  assert.equal(rejView.data.ribbonNodes.find((n) => n.id === 'APPROVAL')?.status, 'UNAVAILABLE');
+  assert.equal(rejView.data.ribbonNodes.find((n) => n.id === 'IMPACT')?.status, 'UNAVAILABLE');
+  assert.equal(rejView.data.ribbonNodes.find((n) => n.id === 'IMPACT')?.detail, 'NOT APPLICABLE — Decision rejected');
+
+  const revView = buildCommandCentreView(maker, { snapshot: null, decision: null, lifecycleStage: 'REVISION_REQUESTED' });
+  assert.equal(revView.data.ribbonNodes.find((n) => n.id === 'APPROVAL')?.status, 'REWORK');
+  assert.equal(revView.data.ribbonNodes.find((n) => n.id === 'IMPACT')?.status, 'UPCOMING');
+  assert.equal(revView.data.ribbonNodes.find((n) => n.id === 'IMPACT')?.detail, 'Awaiting revised decision');
+
+  const apprView = buildCommandCentreView(maker, { snapshot: null, decision: null, lifecycleStage: 'APPROVED_PENDING_RESERVE' });
+  assert.equal(apprView.data.ribbonNodes.find((n) => n.id === 'APPROVAL')?.status, 'COMPLETED');
+  assert.equal(apprView.data.ribbonNodes.find((n) => n.id === 'IMPACT')?.status, 'ACTIVE');
+  assert.match(apprView.data.ribbonNodes.find((n) => n.id === 'IMPACT')?.detail ?? '', /ready to reserve/i);
+
+  const compView = buildCommandCentreView(maker, { snapshot: null, decision: null, lifecycleStage: 'COMPLETED' });
+  assert.equal(compView.data.ribbonNodes.find((n) => n.id === 'IMPACT')?.status, 'COMPLETED');
 });

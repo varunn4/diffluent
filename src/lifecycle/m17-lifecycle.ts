@@ -29,16 +29,17 @@ export type LifecycleStage =
   | 'CLOSED'
   | 'STALE'
   | 'RECOVERY'
+  | 'REVISION_REQUESTED'
   | 'REJECTED'
   | 'CANCELLED'
   | 'EXPIRED';
 
 export const ALLOWED_TRANSITIONS: Readonly<Record<LifecycleStage, readonly LifecycleStage[]>> = {
   DRAFT: ['SUBMITTED', 'CANCELLED'],
-  SUBMITTED: ['EVALUATING', 'REJECTED', 'CANCELLED'],
-  EVALUATING: ['REVIEW', 'REJECTED', 'CANCELLED'],
-  REVIEW: ['PENDING_APPROVAL', 'REJECTED', 'CANCELLED'],
-  PENDING_APPROVAL: ['APPROVED_PENDING_RESERVE', 'REJECTED', 'EXPIRED', 'CANCELLED'],
+  SUBMITTED: ['EVALUATING', 'REVISION_REQUESTED', 'REJECTED', 'CANCELLED'],
+  EVALUATING: ['REVIEW', 'REVISION_REQUESTED', 'REJECTED', 'CANCELLED'],
+  REVIEW: ['PENDING_APPROVAL', 'REVISION_REQUESTED', 'REJECTED', 'CANCELLED'],
+  PENDING_APPROVAL: ['APPROVED_PENDING_RESERVE', 'REVISION_REQUESTED', 'REJECTED', 'EXPIRED', 'CANCELLED'],
   APPROVED_PENDING_RESERVE: ['RESERVED', 'STALE', 'REJECTED', 'EXPIRED', 'CANCELLED'],
   RESERVED: ['EXECUTING', 'STALE', 'CANCELLED', 'EXPIRED'],
   EXECUTING: ['PARTIALLY_EXECUTED', 'COMPLETED', 'STALE', 'CANCELLED'],
@@ -49,6 +50,7 @@ export const ALLOWED_TRANSITIONS: Readonly<Record<LifecycleStage, readonly Lifec
   STALE: ['RECOVERY', 'CANCELLED'],
   // M21: RECOVERY → DRAFT once the recovery version is linked; it is then resubmitted (new version).
   RECOVERY: ['PENDING_APPROVAL', 'DRAFT', 'CANCELLED'],
+  REVISION_REQUESTED: ['DRAFT', 'CANCELLED'],
   REJECTED: ['DRAFT'],
   CANCELLED: [],
   EXPIRED: ['DRAFT'],
@@ -70,6 +72,7 @@ export const STAGE_ROLES: Readonly<Record<LifecycleStage, readonly Role[]>> = {
   CLOSED: ['CHECKER', 'APPROVER'],
   STALE: ['CHECKER', 'APPROVER'],
   RECOVERY: ['MAKER'],
+  REVISION_REQUESTED: ['CHECKER', 'APPROVER'],
   REJECTED: ['CHECKER', 'APPROVER'],
   CANCELLED: ['MAKER', 'APPROVER'],
   EXPIRED: ['CHECKER', 'APPROVER'],
@@ -257,7 +260,7 @@ export class DecisionLifecycleService {
       let rec = await this.store.get(auth.tenantId, decisionId);
 
       // Step 1: Ensure M17 is at least SUBMITTED if M05 is SUBMITTED at this version
-      if (!rec || rec.stage === 'DRAFT' || ((rec.stage === 'REJECTED' || rec.stage === 'EXPIRED') && rec.decisionVersion < decisionVersion)) {
+      if (!rec || rec.stage === 'DRAFT' || ((rec.stage === 'REJECTED' || rec.stage === 'EXPIRED' || rec.stage === 'REVISION_REQUESTED') && rec.decisionVersion < decisionVersion)) {
         const fromStage: LifecycleStage = rec?.stage ?? 'DRAFT';
         const expected = rec?.recordVersion ?? 0;
         const next: DecisionLifecycleRecord = {
@@ -611,7 +614,7 @@ export class DecisionLifecycleService {
     if (PRE_EXECUTION.has(target) && currentDecisionVersion !== input.decisionVersion) {
       return { code: 'STALE_VERSION', message: 'The decision changed; dependent results and approvals are invalid.' };
     }
-    if ((target === 'REVIEW' || target === 'PENDING_APPROVAL' || target === 'APPROVED_PENDING_RESERVE') && isMaker) {
+    if ((target === 'REVIEW' || target === 'PENDING_APPROVAL' || target === 'APPROVED_PENDING_RESERVE' || target === 'REVISION_REQUESTED') && isMaker) {
       return { code: 'FORBIDDEN', message: 'Review and approval stages require an actor independent of the maker.' };
     }
     if (target === 'REVIEW') {

@@ -566,6 +566,20 @@ defineAuthed('listMyPendingActions', async (auth) => {
       if (!c.expired) items.push({ id: `rovo:${c.id}`, kind: 'ROVO_CONFIRMATION', title: `Confirm Rovo request ${c.action}`, detail: `Expires ${c.expiresAt}`, group: 'DECISION', section: 'Rovo requests', priority: 'HIGH' });
     }
   }
+  const decs = await decisionService.listDecisions(auth);
+  if (decs.ok) {
+    for (const d of decs.data) {
+      const lc = await lifecycleService.getState(auth, d.decisionId);
+      const stage = lc.ok ? lc.data.stage : 'DRAFT';
+      const isMaker = decisionMakerIds(d).includes(auth.actorAccountId);
+      // REJECTED / CANCELLED / EXPIRED / COMPLETED / VERIFIED / CLOSED are concluded (never pending rework)
+      if (stage === 'REVISION_REQUESTED' && isMaker) {
+        items.push({ id: `dec-rev:${d.decisionId}`, kind: 'DECISION_REVISION', title: `Revise returned decision ${d.decisionId}`, detail: 'Awaiting revised decision', group: 'DECISION', section: 'Decisions', priority: 'HIGH' });
+      } else if ((stage === 'REVIEW' || stage === 'PENDING_APPROVAL') && !isMaker && (auth.roles.includes('CHECKER') || auth.roles.includes('APPROVER'))) {
+        items.push({ id: `dec-appr:${d.decisionId}`, kind: 'DECISION_APPROVAL', title: `Review / decide ${d.decisionId} v${d.recordVersion}`, detail: `Stage: ${stage}`, group: 'APPROVAL', section: 'Controls', priority: 'HIGH' });
+      }
+    }
+  }
   return { ok: true, data: items, version: 1, traceId };
 });
 

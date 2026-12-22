@@ -51,7 +51,9 @@ export function buildCommandCentreView(
     const snap = input.snapshot;
     const stage = input.lifecycleStage;
 
-    const isRework = stage === 'STALE' || stage === 'RECOVERY' || stage === 'REJECTED';
+    const isRework = stage === 'STALE' || stage === 'RECOVERY' || stage === 'REVISION_REQUESTED';
+    const isRejected = stage === 'REJECTED';
+    const isConcludedWithoutExecution = isRejected || stage === 'CANCELLED' || stage === 'EXPIRED';
     const isApproved =
       stage === 'APPROVED_PENDING_RESERVE' ||
       stage === 'RESERVED' ||
@@ -60,6 +62,19 @@ export function buildCommandCentreView(
       stage === 'COMPLETED' ||
       stage === 'VERIFIED' ||
       stage === 'CLOSED';
+
+    const impactNode = (): RibbonNode => {
+      if (isRejected) return { id: 'IMPACT', label: 'Impact', status: 'UNAVAILABLE', detail: 'NOT APPLICABLE — Decision rejected' };
+      if (isConcludedWithoutExecution) return { id: 'IMPACT', label: 'Impact', status: 'UNAVAILABLE', detail: `NOT APPLICABLE — Decision ${stage.toLowerCase()}` };
+      if (stage === 'REVISION_REQUESTED') return { id: 'IMPACT', label: 'Impact', status: 'UPCOMING', detail: 'Awaiting revised decision' };
+      if (stage === 'STALE' || stage === 'RECOVERY') return { id: 'IMPACT', label: 'Impact', status: 'REWORK', detail: 'Awaiting recovery / revalidation' };
+      if (stage === 'VERIFIED' || stage === 'CLOSED') return { id: 'IMPACT', label: 'Impact', status: 'COMPLETED', detail: 'Execution & outcome verified' };
+      if (stage === 'COMPLETED') return { id: 'IMPACT', label: 'Impact', status: 'COMPLETED', detail: 'Execution completed — awaiting outcome verification' };
+      if (stage === 'EXECUTING' || stage === 'PARTIALLY_EXECUTED') return { id: 'IMPACT', label: 'Impact', status: 'ACTIVE', detail: 'Execution in progress' };
+      if (stage === 'RESERVED') return { id: 'IMPACT', label: 'Impact', status: 'ACTIVE', detail: 'Resources reserved — awaiting execution' };
+      if (stage === 'APPROVED_PENDING_RESERVE') return { id: 'IMPACT', label: 'Impact', status: 'ACTIVE', detail: 'Approved — ready to reserve & authorise execution' };
+      return { id: 'IMPACT', label: 'Impact', status: 'UPCOMING', detail: 'Awaiting clearance' };
+    };
 
     const ribbonNodes: RibbonNode[] = [
       {
@@ -102,24 +117,16 @@ export function buildCommandCentreView(
         label: 'Approval',
         status: isRework
           ? 'REWORK'
-          : isApproved
-            ? 'COMPLETED'
-            : stage === 'PENDING_APPROVAL' || stage === 'REVIEW'
-              ? 'ACTIVE'
-              : 'UPCOMING',
-        detail: stage,
+          : isConcludedWithoutExecution
+            ? 'UNAVAILABLE'
+            : isApproved
+              ? 'COMPLETED'
+              : stage === 'PENDING_APPROVAL' || stage === 'REVIEW'
+                ? 'ACTIVE'
+                : 'UPCOMING',
+        detail: isRejected ? 'REJECTED — Closed without execution' : stage,
       },
-      {
-        id: 'IMPACT',
-        label: 'Impact',
-        status:
-          stage === 'VERIFIED' || stage === 'CLOSED'
-            ? 'COMPLETED'
-            : stage === 'EXECUTING' || stage === 'RESERVED'
-              ? 'ACTIVE'
-              : 'UPCOMING',
-        detail: stage === 'RESERVED' || stage === 'EXECUTING' ? 'Resources reserved' : 'Awaiting clearance',
-      },
+      impactNode(),
     ];
 
     return okResult(

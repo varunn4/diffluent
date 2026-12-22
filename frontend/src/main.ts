@@ -1293,8 +1293,12 @@ function approvalWorkspacePanel(): HTMLElement {
     }
     if (st.approval) {
       statusLines.push(el('div', {}, `Approval: ${st.approval.status} (v${st.approval.recordVersion}, expires ${st.approval.expiresAt})${st.routing?.eligibleApprovers?.length ? ` · Eligible approvers: ${st.routing.eligibleApprovers.map((a) => a.actorId).join(', ')}` : ''}`));
+    } else if (stage === 'REJECTED') {
+      statusLines.push(el('div', { class: 'muted' }, 'Concluded — Decision rejected without execution. Impact: NOT APPLICABLE — Decision rejected.'));
+    } else if (stage === 'REVISION_REQUESTED') {
+      statusLines.push(el('div', { class: 'flag' }, 'Returned for revision — open rework pathway. Impact: Awaiting revised decision.'));
     } else {
-      statusLines.push(el('div', { class: 'muted' }, st.controls && !st.controls.report.overallCleared ? 'Approval blocked — HARD financial control failed. Next permitted action: Reject or Return for revision.' : 'Approval history retrieved — no approval records for this version.'));
+      statusLines.push(el('div', { class: 'muted' }, st.controls && !st.controls.report.overallCleared ? 'Approval blocked — HARD financial control failed. Next permitted action: Reject (conclude) or Return for revision.' : 'Approval history retrieved — no approval records for this version.'));
     }
     if (st.reservation) {
       statusLines.push(el('div', {}, `Reservation ${st.reservation.reservationId}: ${st.reservation.status} (v${st.reservation.recordVersion}, held ${st.reservation.activeHeldMinor / 100} ${st.decision.currency})`));
@@ -1343,19 +1347,26 @@ function approvalWorkspacePanel(): HTMLElement {
       btns.push(b);
     }
     if ((stage === 'EVALUATING' || stage === 'REVIEW' || stage === 'PENDING_APPROVAL') && !st.actor.isMaker) {
-      const b = el('button', { class: 'secondary', type: 'button' }, 'Reject / return for revision');
-      b.addEventListener('click', () => {
-        const reason = reasonInput.value.trim() || 'Rejected due to failed controls / financial collision; revise and resubmit.';
+      const retBtn = el('button', { class: 'secondary', type: 'button' }, 'Return for revision');
+      retBtn.addEventListener('click', () => {
+        const reason = reasonInput.value.trim() || 'Returned for revision; adjust parameters/schedule and resubmit.';
+        void runAction({ resolver: 'transitionLifecycle', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, decisionVersion: decVer, targetStage: 'REVISION_REQUESTED', reason, expectedVersion: lcVer, idempotencyKey: keys.keyFor('transitionLifecycle', { decisionId: st.decision.decisionId, targetStage: 'REVISION_REQUESTED', expectedVersion: lcVer }) });
+      });
+      btns.push(retBtn);
+
+      const rejBtn = el('button', { class: 'secondary', type: 'button' }, 'Reject (conclude without execution)');
+      rejBtn.addEventListener('click', () => {
+        const reason = reasonInput.value.trim() || 'Rejected — concluded without execution.';
         if (st.approval && (st.approval.status === 'PENDING_APPROVAL' || st.approval.status === 'APPROVED_PENDING_RESERVE')) {
           void runAction({ resolver: 'rejectDecision', kind: 'write' }, { decisionId: st.decision.decisionId, decisionVersion: decVer, reason, expectedVersion: st.approval.recordVersion });
         } else {
           void runAction({ resolver: 'transitionLifecycle', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, decisionVersion: decVer, targetStage: 'REJECTED', reason, expectedVersion: lcVer, idempotencyKey: keys.keyFor('transitionLifecycle', { decisionId: st.decision.decisionId, targetStage: 'REJECTED', expectedVersion: lcVer }) });
         }
       });
-      btns.push(b);
+      btns.push(rejBtn);
     }
-    if (stage === 'REJECTED') {
-      const b = el('button', { class: 'secondary', type: 'button' }, 'Reopen as Draft (revise)');
+    if (stage === 'REVISION_REQUESTED' && st.actor.isMaker) {
+      const b = el('button', { class: 'primary', type: 'button' }, 'Reopen as Draft (create revision)');
       b.addEventListener('click', () => void runAction({ resolver: 'transitionLifecycle', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, decisionVersion: decVer, targetStage: 'DRAFT', reason: reasonInput.value.trim() || 'Reopened for revision', expectedVersion: lcVer, idempotencyKey: keys.keyFor('transitionLifecycle', { decisionId: st.decision.decisionId, targetStage: 'DRAFT', expectedVersion: lcVer }) }));
       btns.push(b);
     }
