@@ -3,7 +3,7 @@ import { requireAnyRole, requireAuthenticatedContext } from '../auth/authorizati
 import { ALL_ROLES, TenantContext } from '../domain/entities';
 import { DiffluentError } from '../domain/errors';
 import { rememberResult, replayOrNull, requestHash } from '../domain/idempotency';
-import { errResult, newTraceId, okResult } from '../domain/result';
+import { errResult, errorToResult, newTraceId, okResult } from '../domain/result';
 import { RecordEnvelope, Result, ValidationIssue } from '../domain/types';
 import { StoreWrite, TenantScopedStore } from '../repositories/interfaces';
 import { parseCsv } from '../validation/csv';
@@ -175,7 +175,7 @@ function isIsoCurrency(val: string): boolean {
   return /^[A-Z]{3}$/.test(val);
 }
 
-const SOURCE_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const SOURCE_ID = /^[A-Za-z0-9.:_-]{1,64}$/;
 const SHORT_ID = /^[A-Za-z0-9._\-/ ]{1,100}$/;
 
 export interface StageInput {
@@ -252,7 +252,7 @@ export class IngestionService {
     }
     const sourceId = typeof input.sourceId === 'string' && input.sourceId.trim() ? input.sourceId.trim() : undefined;
     if (sourceId !== undefined && !SOURCE_ID.test(sourceId)) {
-      return errResult('VALIDATION_ERROR', [{ field: 'sourceId', message: 'sourceId must be 1-64 letters, digits, dot, underscore or hyphen.' }], traceId);
+      return errResult('VALIDATION_ERROR', [{ field: 'sourceId', message: 'sourceId must be 1-64 letters, digits, dot, underscore, hyphen or colon.' }], traceId);
     }
     const requiredHeaders = REPORT_HEADERS[input.reportType];
     if (!requiredHeaders) {
@@ -612,6 +612,182 @@ export class IngestionService {
     }
     return errResult('INTERNAL_ERROR', [{ field: 'service', message: String(err) }], traceId);
   }
+
+  /**
+   * Consolidated multi-file CSV staging: auto-generates batchIds when omitted and returns
+   * item-wise validation results without bypassing row-level quarantine or schema checks.
+   */
+  async batchStageCsvUploads(
+    authInput: Partial<TenantContext> | undefined,
+    input: {
+      readonly items: readonly {
+        readonly batchId?: string;
+        readonly reportType: ReportType;
+        readonly asOf: string;
+        readonly csvContent: string;
+        readonly sourceId?: string;
+      }[];
+    },
+  ): Promise<Result<{
+    readonly items: readonly {
+      readonly batchId: string;
+      readonly reportType: ReportType;
+      readonly outcome: 'STAGED' | 'FAILED';
+      readonly recordVersion?: number;
+      readonly validCount?: number;
+      readonly quarantineCount?: number;
+      readonly code?: string;
+      readonly reason?: string;
+    }[];
+    readonly succeededCount: number;
+    readonly failedCount: number;
+  }>> {
+    const traceId = newTraceId();
+    try {
+      const auth = requireAuthenticatedContext(authInput);
+      requireAnyRole(auth, ['MAKER', 'ADMIN']);
+      if (!Array.isArray(input.items) || input.items.length === 0) {
+        return errResult('VALIDATION_ERROR', [{ field: 'items', message: 'Provide at least one CSV report to stage.' }], traceId);
+      }
+      const ts = Date.now();
+      const results: {
+        readonly batchId: string;
+        readonly reportType: ReportType;
+        readonly outcome: 'STAGED' | 'FAILED';
+        readonly recordVersion?: number;
+        readonly validCount?: number;
+        readonly quarantineCount?: number;
+        readonly code?: string;
+        readonly reason?: string;
+      }[] = [];
+      for (let i = 0; i < input.items.length; i++) {
+        const it = input.items[i]!;
+        const batchId = it.batchId?.trim() || `BATCH-${it.reportType}-${ts}-${i + 1}`;
+        const res = await this.stageCsvUpload(authInput, {
+          batchId,
+          reportType: it.reportType,
+          asOf: it.asOf,
+          csvContent: it.csvContent,
+          ...(it.sourceId ? { sourceId: it.sourceId } : {}),
+        });
+        if (res.ok) {
+          results.push({
+            batchId: res.data.id,
+            reportType: res.data.reportType,
+            outcome: 'STAGED',
+            recordVersion: res.data.recordVersion,
+            validCount: res.data.validRows.length,
+            quarantineCount: res.data.quarantinedRows.length,
+          });
+        } else {
+          results.push({
+            batchId,
+            reportType: it.reportType,
+            outcome: 'FAILED',
+            code: res.code,
+            reason: res.issues[0]?.message ?? res.code,
+          });
+        }
+      }
+      return okResult(
+        {
+          items: results,
+          succeededCount: results.filter((r) => r.outcome === 'STAGED').length,
+          failedCount: results.filter((r) => r.outcome === 'FAILED').length,
+        },
+        1,
+        traceId,
+      );
+    } catch (err) {
+      return errorToResult(err, traceId);
+    }
+  }
+
+  /**
+   * Consolidated checker publication: publishes all eligible staged batches (or selected batchIds)
+   * using their stored recordVersion, enforcing Checker != Maker on every batch.
+   */
+  async batchPublishBatches(
+    authInput: Partial<TenantContext> | undefined,
+    input?: { readonly batchIds?: readonly string[] },
+  ): Promise<Result<{
+    readonly items: readonly {
+      readonly batchId: string;
+      readonly reportType?: ReportType;
+      readonly outcome: 'PUBLISHED' | 'SKIPPED' | 'FAILED';
+      readonly recordVersion?: number;
+      readonly code?: string;
+      readonly reason?: string;
+    }[];
+    readonly succeededCount: number;
+    readonly skippedCount: number;
+    readonly failedCount: number;
+  }>> {
+    const traceId = newTraceId();
+    try {
+      const auth = requireAuthenticatedContext(authInput);
+      requireAnyRole(auth, ['CHECKER', 'ADMIN']);
+      const listRes = await this.listBatches(authInput);
+      const all = listRes.ok ? listRes.data : [];
+      const selected = input?.batchIds && input.batchIds.length > 0 ? new Set(input.batchIds) : null;
+      const targets = selected ? all.filter((b) => selected.has(b.id)) : all.filter((b) => b.status === 'STAGED');
+      const results: {
+        readonly batchId: string;
+        readonly reportType?: ReportType;
+        readonly outcome: 'PUBLISHED' | 'SKIPPED' | 'FAILED';
+        readonly recordVersion?: number;
+        readonly code?: string;
+        readonly reason?: string;
+      }[] = [];
+      for (const b of targets) {
+        if (b.status === 'PUBLISHED') {
+          results.push({ batchId: b.id, reportType: b.reportType, outcome: 'SKIPPED', recordVersion: b.recordVersion, reason: 'Already published.' });
+          continue;
+        }
+        const res = await this.publishBatch(authInput, b.id, b.recordVersion);
+        if (res.ok) {
+          results.push({ batchId: b.id, reportType: b.reportType, outcome: 'PUBLISHED', recordVersion: res.data.recordVersion });
+        } else {
+          results.push({ batchId: b.id, reportType: b.reportType, outcome: 'FAILED', recordVersion: b.recordVersion, code: res.code, reason: res.issues[0]?.message ?? res.code });
+        }
+      }
+      return okResult(
+        {
+          items: results,
+          succeededCount: results.filter((r) => r.outcome === 'PUBLISHED').length,
+          skippedCount: results.filter((r) => r.outcome === 'SKIPPED').length,
+          failedCount: results.filter((r) => r.outcome === 'FAILED').length,
+        },
+        1,
+        traceId,
+      );
+    } catch (err) {
+      return errorToResult(err, traceId);
+    }
+  }
+}
+
+export interface CsvSchemaSummary {
+  readonly reportType: TabularReportType;
+  readonly requiredHeaders: readonly string[];
+  readonly optionalHeaders: readonly string[];
+  readonly isDay1Required: boolean;
+  readonly templateCsv: string;
+}
+
+export function getCsvSchemas(): readonly CsvSchemaSummary[] {
+  return (Object.keys(REPORT_HEADERS) as TabularReportType[]).map((reportType) => {
+    const req = REPORT_HEADERS[reportType];
+    const opt = OPTIONAL_HEADERS[reportType] ?? [];
+    const all = [...req, ...opt];
+    return {
+      reportType,
+      requiredHeaders: req,
+      optionalHeaders: opt,
+      isDay1Required: REQUIRED_DAY1_TYPES.includes(reportType),
+      templateCsv: `${all.join(',')}\n`,
+    };
+  });
 }
 
 function envelope(auth: TenantContext, id: string, at: string): RecordEnvelope {

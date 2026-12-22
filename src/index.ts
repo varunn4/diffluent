@@ -8,6 +8,7 @@ import { errorToResult, newTraceId } from './domain/result';
 import { Result } from './domain/types';
 import { BusinessRuleId, IMPLEMENTED_RULE_VERSIONS } from './engines/registry';
 import { BusinessRuleEvent, BusinessRuleRecord, BusinessRuleRegistryService } from './governance/business-rule-registry';
+import { runTechnicalPlatformVerification, TechProbeRecord } from './governance/technical-validation';
 import { ApprovalEvent, ApprovalRecord, ApprovalService, AuthorityEvent, AuthorityLimitRecord, AuthorityLimitService, DelegationRecord } from './governance/m15-approval';
 import { ForgeEntityReservationStore, ReservationLedgerService } from './governance/m16-reservation';
 import { DecisionLifecycleRecord, DecisionLifecycleService, LifecycleTransitionEvent } from './lifecycle/m17-lifecycle';
@@ -18,7 +19,7 @@ import { OrganisationService, OrgProfile, OrgUnit } from './services/m01-organis
 import { BusinessSnapshot, BusinessTwinService, SnapshotHeadRecord } from './services/m02-business-twin';
 import { ContinuousRevalidationService, RevalidationRunRecord, StoreDataRevalidationGate } from './lifecycle/m20-revalidation';
 import { DecisionRecoveryService, RecoveryPlanRecord, StoreRecoveryLinkReader } from './lifecycle/m21-recovery';
-import { BatchHistoryEvent, BatchIndexRecord, IngestionService, ReportBatch, ReportType } from './services/m03-ingestion';
+import { BatchHistoryEvent, BatchIndexRecord, getCsvSchemas, IngestionService, ReportBatch, ReportType } from './services/m03-ingestion';
 import { DataSourceRecord, SourceConfirmationPolicy, SourceRegistryService } from './services/m03-source-registry';
 import { CashObligationRecord, CashObligationService, NoAdditionalObligationsRecord, ObligationCategory, ObligationRecurrence, PaymentScheduleRevisionRecord } from './services/m03-obligations';
 import { PolicyService, PolicyVersionRecord } from './services/m04-policies';
@@ -138,7 +139,9 @@ const feasibilityGate: FeasibilityGateService = new FeasibilityGateService(
   decisionReader,
 );
 // Lines carry server-derived required dates and the approved `reservation.validity` (none = not configured).
-const reservationService = new ReservationLedgerService(new ForgeEntityReservationStore(), approvalService, ruleRegistry, lifecycleReader, feasibilityGate, undefined, {
+const reservationAtomicStore = new ForgeEntityReservationStore();
+const techProbeStore = new ForgeKvsTenantStore<TechProbeRecord>('tech-probes');
+const reservationService = new ReservationLedgerService(reservationAtomicStore, approvalService, ruleRegistry, lifecycleReader, feasibilityGate, undefined, {
   decisions: decisionReader,
   validityEnd: async (tenantId: string, fromDate: string) => {
     const r = await resolveReservationValidityEnd(parameterService, tenantId, fromDate);
@@ -170,6 +173,7 @@ const scenarioService = new ScenarioService(scenarioStore, twinService);
 // Paths are built only inside the transports, from fixed templates with escaped parameters.
 const jiraAsApp: ProductRequest = async (path, init) => (await api.asApp().requestJira(assumeTrustedRoute(path), init)) as unknown as ProductResponse;
 const confluenceAsUser: ProductRequest = async (path, init) => (await api.asUser().requestConfluence(assumeTrustedRoute(path), init)) as unknown as ProductResponse;
+const confluenceAsApp: ProductRequest = async (path, init) => (await api.asApp().requestConfluence(assumeTrustedRoute(path), init)) as unknown as ProductResponse;
 const outboxService = new JiraOutboxService(
   new ForgeKvsTenantStore<OutboxItemRecord>('jira-outbox'),
   new ForgeKvsTenantStore<OutboxEventRecord>('jira-outbox-history'),
@@ -388,6 +392,263 @@ defineAuthed('activateBusinessRule', async (auth, p) =>
 defineAuthed('revokeBusinessRule', async (auth, p) =>
   ruleRegistry.revoke(auth, requiredString(p, 'ruleId') as BusinessRuleId, requiredString(p, 'reason'), requiredString(p, 'evidenceRef'), requiredInt(p, 'expectedVersion')),
 );
+
+defineAuthed('batchApproveBusinessRules', async (auth, p) =>
+  ruleRegistry.batchApprove(auth, {
+    ruleIds: Array.isArray(p?.ruleIds) ? (p.ruleIds as unknown[]).map((r) => String(r) as BusinessRuleId) : [],
+    ruleVersion: requiredString(p, 'ruleVersion'),
+    evidenceRef: requiredString(p, 'evidenceRef'),
+    notes: optionalString(p, 'notes'),
+  }),
+);
+
+defineAuthed('batchTechnicalAcceptBusinessRules', async (auth, p) =>
+  ruleRegistry.batchRecordTechnicalAcceptance(auth, {
+    ruleIds: Array.isArray(p?.ruleIds) ? (p.ruleIds as unknown[]).map((r) => String(r) as BusinessRuleId) : undefined,
+    verificationRef: requiredString(p, 'verificationRef'),
+  }),
+);
+
+defineAuthed('activateAllEligibleRules', async (auth, p) =>
+  ruleRegistry.activateAllEligible(auth, { evidenceRef: optionalString(p, 'evidenceRef') }),
+);
+
+defineAuthed('runTechnicalPlatformVerification', async (auth) =>
+  runTechnicalPlatformVerification(auth, {
+    probeStore: techProbeStore,
+    reservationStore: reservationAtomicStore,
+    policyEpochCurrent: (tenantId) => policyEpochReader.currentEpoch(tenantId),
+    rovoPing,
+    jiraRequest: jiraAsApp,
+    confluenceRequest: confluenceAsUser,
+    confluenceAppRequest: confluenceAsApp,
+  }),
+);
+
+// ---- Consolidated Config, Bulk Ingestion, Readiness & Pending Inbox (Amendment v0.3 P0) ----
+defineAuthed('batchProposeParameters', async (auth, p) => {
+  const rawItems = Array.isArray(p?.items) ? (p.items as Payload[]) : [];
+  const items = rawItems.map((it) => ({
+    key: requiredString(it, 'key'),
+    scope: parameterScope(it),
+    value: parameterValue(it),
+    reason: requiredString(it, 'reason'),
+    evidenceRef: requiredString(it, 'evidenceRef'),
+  }));
+  return parameterService.batchPropose(auth, items);
+});
+
+defineAuthed('batchApproveParameters', async (auth, p) => {
+  const rawItems = Array.isArray(p?.items) ? (p.items as Payload[]) : undefined;
+  const items = rawItems?.map((it) => ({ key: requiredString(it, 'key'), scope: parameterScope(it) }));
+  return parameterService.batchApprove(auth, items);
+});
+
+defineAuthed('getCsvSchemas', async () => ({
+  ok: true,
+  data: getCsvSchemas(),
+  version: 1,
+  traceId: newTraceId(),
+}));
+
+defineAuthed('batchStageCsvBatches', async (auth, p) => {
+  const rawItems = Array.isArray(p?.items) ? (p.items as Payload[]) : [];
+  const items = rawItems.map((it) => ({
+    batchId: optionalString(it, 'batchId'),
+    reportType: requiredString(it, 'reportType') as ReportType,
+    asOf: requiredString(it, 'asOf'),
+    csvContent: requiredString(it, 'csvContent'),
+    sourceId: optionalString(it, 'sourceId'),
+  }));
+  return ingestionService.batchStageCsvUploads(auth, { items });
+});
+
+defineAuthed('batchPublishBatches', async (auth, p) => {
+  const batchIds = Array.isArray(p?.batchIds) ? (p.batchIds as unknown[]).map(String) : undefined;
+  return ingestionService.batchPublishBatches(auth, { batchIds });
+});
+
+defineAuthed('checkAnalysisReadiness', async (auth, p) => {
+  const traceId = newTraceId();
+  const [rulesRes, paramsRes, head] = await Promise.all([
+    ruleRegistry.getStatus(auth),
+    parameterService.listParameters(auth),
+    twinService.getHead(auth.tenantId),
+  ]);
+  const blockers: { readonly area: string; readonly key: string; readonly message: string; readonly group: string; readonly section: string }[] = [];
+
+  if (rulesRes.ok) {
+    for (const r of rulesRes.data) {
+      if (!r.active) {
+        blockers.push({ area: 'Business rule', key: r.ruleId, message: `${r.ruleId} is ${r.stage}: ${r.blockers.join('; ')}`, group: 'INPUTS', section: 'Business rules' });
+      }
+    }
+  }
+  const requiredParams = ['cash.minimumBuffer', 'stock.safetyStockPolicy', 'stock.planningHorizon', 'fx.maxRateAge', 'repair.rankingOrder', 'reservation.validity', 'governance.ruleActivationMode'];
+  const missingParameters: string[] = [];
+  if (paramsRes.ok) {
+    for (const k of requiredParams) {
+      const entry = paramsRes.data.find((x) => x.definition.key === k);
+      const isSet = Boolean(entry && (entry.definition.approvedDefault !== undefined || entry.settings.some((s) => s.active !== undefined)));
+      if (!isSet) {
+        missingParameters.push(k);
+        blockers.push({ area: 'Configuration', key: k, message: `${k} is not configured.`, group: 'INPUTS', section: 'Configuration' });
+      }
+    }
+  }
+  if (!head) {
+    blockers.push({ area: 'Business Twin', key: 'snapshot', message: 'No published business snapshot exists yet.', group: 'INPUTS', section: 'Snapshots' });
+  }
+  const decisionId = optionalString(p, 'decisionId');
+  let decisionStatus: string | undefined;
+  if (decisionId) {
+    const dec = await decisionService.getDecision(auth, decisionId);
+    if (!dec.ok) blockers.push({ area: 'Decision', key: decisionId, message: `Decision ${decisionId} not found.`, group: 'DECISION', section: 'Decisions' });
+    else decisionStatus = dec.data.status;
+  }
+  return {
+    ok: true,
+    data: {
+      ready: blockers.length === 0,
+      blockers,
+      missingParameters,
+      snapshotHead: head,
+      activeRules: rulesRes.ok ? rulesRes.data.filter((r) => r.active).map((r) => r.ruleId) : [],
+      ...(decisionStatus ? { decisionStatus } : {}),
+    },
+    version: 1,
+    traceId,
+  };
+});
+
+defineAuthed('listMyPendingActions', async (auth) => {
+  const traceId = newTraceId();
+  const items: { readonly id: string; readonly kind: string; readonly title: string; readonly detail: string; readonly group: string; readonly section: string; readonly priority: 'HIGH' | 'MEDIUM' }[] = [];
+
+  if (auth.roles.includes('CHECKER') || auth.roles.includes('ADMIN')) {
+    const batches = await ingestionService.listBatches(auth);
+    if (batches.ok) {
+      for (const b of batches.data) {
+        if (b.status === 'STAGED' && b.actorId !== auth.actorAccountId) {
+          items.push({ id: `batch:${b.id}`, kind: 'DATA_PUBLISH', title: `Publish batch ${b.id}`, detail: `${b.reportType} · ${b.validRows.length} valid rows`, group: 'INPUTS', section: 'Data batches', priority: 'MEDIUM' });
+        }
+      }
+    }
+  }
+  if (auth.roles.includes('BUSINESS_RULE_OWNER')) {
+    const params = await parameterService.listParameters(auth);
+    if (params.ok) {
+      for (const p of params.data) {
+        for (const s of p.settings) {
+          if (s.pending && s.pending.proposedBy !== auth.actorAccountId) {
+            items.push({ id: `param:${p.definition.key}:${s.scopeKey}`, kind: 'PARAMETER_APPROVAL', title: `Approve parameter ${p.definition.key}`, detail: `Scope ${s.scopeKey} · proposed by ${s.pending.proposedBy}`, group: 'INPUTS', section: 'Configuration', priority: 'HIGH' });
+          }
+        }
+      }
+    }
+  }
+  const rules = await ruleRegistry.getStatus(auth);
+  if (rules.ok) {
+    for (const r of rules.data) {
+      if (r.active) continue;
+      if (r.status !== 'APPROVED' && auth.roles.includes('BUSINESS_RULE_OWNER')) {
+        items.push({ id: `rule-app:${r.ruleId}`, kind: 'RULE_APPROVAL', title: `Approve business rule ${r.ruleId}`, detail: r.blockers.join('; '), group: 'INPUTS', section: 'Business rules', priority: 'HIGH' });
+      } else if (r.technicalAcceptancePending && auth.roles.includes('TECHNICAL_OWNER') && r.decidedBy !== auth.actorAccountId) {
+        items.push({ id: `rule-tech:${r.ruleId}`, kind: 'RULE_TECH_ACCEPTANCE', title: `Technical acceptance for ${r.ruleId}`, detail: r.technicalPrerequisite ?? 'verification', group: 'INPUTS', section: 'Business rules', priority: 'HIGH' });
+      } else if (r.status === 'APPROVED' && !r.technicalAcceptancePending && auth.roles.includes('BUSINESS_RULE_OWNER')) {
+        items.push({ id: `rule-act:${r.ruleId}`, kind: 'RULE_ACTIVATION', title: `Activate rule ${r.ruleId}`, detail: r.blockers.join('; '), group: 'INPUTS', section: 'Business rules', priority: 'HIGH' });
+      }
+    }
+  }
+  const rovo = await rovoService.listMyConfirmations(auth);
+  if (rovo.ok) {
+    for (const c of rovo.data) {
+      if (!c.expired) items.push({ id: `rovo:${c.id}`, kind: 'ROVO_CONFIRMATION', title: `Confirm Rovo request ${c.action}`, detail: `Expires ${c.expiresAt}`, group: 'DECISION', section: 'Rovo requests', priority: 'HIGH' });
+    }
+  }
+  return { ok: true, data: items, version: 1, traceId };
+});
+
+defineAuthed('publishReportToConfluence', async (auth, p) => {
+  const traceId = newTraceId();
+  try {
+    requireAnyRole(auth, ['MAKER', 'CHECKER', 'APPROVER', 'ADMIN', 'BUSINESS_RULE_OWNER']);
+    const spaceId = requiredString(p, 'spaceId');
+    const title = requiredString(p, 'title');
+    const summary = requiredString(p, 'summary');
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const html = `<h2>${esc(title)}</h2><p>${esc(summary)}</p><p><em>Published from Diffluent by ${esc(auth.actorAccountId)}</em></p>`;
+    const transport = new ForgeConfluenceTransport(confluenceAsUser);
+    const page = await transport.publishPage(spaceId, title, html);
+    return { ok: true, data: page, version: 1, traceId };
+  } catch (err) {
+    return errorToResult(err, traceId);
+  }
+});
+
+defineAuthed('listSelectorOptions', async (auth, p) => {
+  const traceId = newTraceId();
+  const snapId = optionalString(p, 'snapshotId') ?? (await twinService.getHead(auth.tenantId))?.snapshotId;
+  const skus = new Set<string>();
+  const suppliers = new Set<string>();
+  const customers = new Set<string>();
+  const locations = new Set<string>();
+  const departments = new Set<string>();
+  const legalEntities = new Set<string>();
+  const skuDefaults: Record<string, { unit?: string; currency?: string; locationId?: string }> = {};
+  if (snapId) {
+    const loadedSnap = await twinService.loadSnapshot(auth.tenantId, snapId);
+    for (const pos of loadedSnap ? loadedSnap.positions : []) {
+      if (pos.sku) {
+        skus.add(pos.sku);
+        const cur = skuDefaults[pos.sku] ?? {};
+        if (!cur.unit && pos.unit) cur.unit = pos.unit;
+        if (!cur.currency && pos.currency) cur.currency = pos.currency;
+        if (!cur.locationId && pos.locationId) cur.locationId = pos.locationId;
+        skuDefaults[pos.sku] = cur;
+      }
+      if (pos.counterpartyId?.startsWith('SUPPLIER.')) suppliers.add(pos.counterpartyId.slice('SUPPLIER.'.length));
+      if (pos.counterpartyId?.startsWith('CUSTOMER.')) customers.add(pos.counterpartyId.slice('CUSTOMER.'.length));
+      if (pos.locationId) locations.add(pos.locationId);
+      if (pos.departmentId) departments.add(pos.departmentId);
+      if (pos.legalEntityId) legalEntities.add(pos.legalEntityId);
+    }
+  }
+  const sourceMap = new Map<string, { sourceId: string; name: string; reportType: string }>();
+  const regSources = await sourceRegistryService.listSources(auth);
+  if (!regSources.ok) return regSources;
+  for (const s of regSources.data) sourceMap.set(s.sourceId, { sourceId: s.sourceId, name: s.name, reportType: s.reportType });
+  const batches = await ingestionService.listBatches(auth);
+  if (!batches.ok) return batches;
+  for (const b of batches.data) {
+    const sid = b.sourceId ?? b.sourceRef;
+    if (sid && !sourceMap.has(sid)) {
+      sourceMap.set(sid, { sourceId: sid, name: b.sourceId ? b.sourceId : `${b.reportType} (${b.sourceRef})`, reportType: b.reportType });
+    }
+  }
+  const decs = await decisionService.listDecisions(auth);
+  const decisions = decs.ok ? decs.data.map((d) => ({ decisionId: d.decisionId, title: d.title, version: d.recordVersion, status: d.status })) : [];
+  if (decs.ok) {
+    for (const d of decs.data) if (d.legalEntityId) legalEntities.add(d.legalEntityId);
+  }
+  return {
+    ok: true,
+    data: {
+      snapshotId: snapId ?? null,
+      skus: [...skus].sort(),
+      suppliers: [...suppliers].sort(),
+      customers: [...customers].sort(),
+      locations: [...locations].sort(),
+      departments: [...departments].sort(),
+      legalEntities: [...legalEntities].sort(),
+      sources: [...sourceMap.values()].sort((a, b) => a.sourceId.localeCompare(b.sourceId)),
+      skuDefaults,
+      decisions,
+    },
+    version: 1,
+    traceId,
+  };
+});
 
 // ---- Related-decision linkage (M05, V0.3.1 C8) ----
 defineAuthed('scanDecisionLinks', async (auth, p) => linkService.scanDecision(auth, requiredString(p, 'decisionId')));

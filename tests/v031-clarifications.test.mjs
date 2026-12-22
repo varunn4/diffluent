@@ -6,19 +6,21 @@ import assert from 'node:assert/strict';
 import { InMemoryTenantStore } from '../dist/src/repositories/memory-repository.js';
 import { BusinessRuleRegistryService } from '../dist/src/governance/business-rule-registry.js';
 import { IMPLEMENTED_RULE_VERSIONS } from '../dist/src/engines/registry.js';
+import { runTechnicalPlatformVerification } from '../dist/src/governance/technical-validation.js';
 import {
-  ParameterRegistryService, PARAMETER_CATALOGUE, addDuration, resolveForecastSettings, resolvePlanningHorizonEnd, resolveSafetyStockPolicy, resolveRankingOrder,
+  ParameterRegistryService, PARAMETER_CATALOGUE, addDuration, resolveForecastSettings, resolvePlanningHorizonEnd, resolveSafetyStockPolicy, resolveRankingOrder, twinSettingsReader, resolveD05ReceiptConfirmation,
 } from '../dist/src/services/m04-parameters.js';
 import { DecisionPassportService } from '../dist/src/services/m23-passport.js';
 import { StoreRevalidationTargets } from '../dist/src/lifecycle/lifecycle-reader.js';
-import { IngestionService } from '../dist/src/services/m03-ingestion.js';
+import { IngestionService, getCsvSchemas } from '../dist/src/services/m03-ingestion.js';
+import { ForgeConfluenceTransport } from '../dist/src/integrations/forge-atlassian-transport.js';
 import { BusinessTwinService } from '../dist/src/services/m02-business-twin.js';
 import { reconcilePurchaseOrders } from '../dist/src/engines/finance/po-reconciliation.js';
 import { computeGrossProfit, incrementalGrossProfit } from '../dist/src/engines/finance/m07-gross-profit.js';
 import { evaluateForecastModel } from '../dist/src/engines/forecast/m10-forecasting.js';
 import { classifyStockOut, stockOutAllowsProceeding } from '../dist/src/engines/operations/m08-stockout.js';
 import { generateRepairCandidates } from '../dist/src/engines/repair/m12-repair.js';
-import { SYNTHETIC_CSV_D08_DEMAND_HISTORY, SYNTHETIC_DEMAND_HISTORY_WEEKS } from '../dist/fixtures/day1-inr-paise.js';
+import { SYNTHETIC_AS_OF, SYNTHETIC_CSV_D01_CASH, SYNTHETIC_CSV_D04_STOCK, SYNTHETIC_CSV_D05_OPEN_PO, SYNTHETIC_CSV_D08_DEMAND_HISTORY, SYNTHETIC_DEMAND_HISTORY_WEEKS } from '../dist/fixtures/day1-inr-paise.js';
 import { testRuleSnapshot, testActivationMode } from './helpers/rules.mjs';
 import { T, buildGovernance, checker, approver, approver2, maker, maker2, moveTo, ruleOwner, ruleOwner2, setTestAuthority, submitDecision, FEASIBLE_COLLISION_REPORT } from './helpers/governance.mjs';
 
@@ -30,19 +32,186 @@ const ingChecker = { tenantId: 't-v031', actorAccountId: 'u-checker', roles: ['C
 // ------------------------------------------------------------------------------------------
 // C9 — business approval, implementation, technical validation and activation are distinct
 // ------------------------------------------------------------------------------------------
-test('C9: the production implementation catalogue is empty, so an approved rule cannot be activated', async () => {
-  assert.deepEqual(Object.keys(IMPLEMENTED_RULE_VERSIONS), []);
-  const reg = new BusinessRuleRegistryService(new InMemoryTenantStore('r'), new InMemoryTenantStore('rh'));
+test('C9: production implementation catalogue declares BL01–BL07; unimplemented versions still cannot be activated', async () => {
+  assert.deepEqual(Object.keys(IMPLEMENTED_RULE_VERSIONS), ['BL01', 'BL02', 'BL03', 'BL04', 'BL05', 'BL06', 'BL07']);
+  const reg = new BusinessRuleRegistryService(
+    new InMemoryTenantStore('r'),
+    new InMemoryTenantStore('rh'),
+    IMPLEMENTED_RULE_VERSIONS,
+    testActivationMode('STANDARD_TWO_PERSON'),
+  );
   const owner = { tenantId: 't1', actorAccountId: 'swetha', roles: ['BUSINESS_RULE_OWNER'] };
-  const a = await reg.recordDecision(owner, { ruleId: 'BL01', ruleVersion: 'V0.3.1', decision: 'APPROVED', evidenceRef: 'TEST' }, 0);
-  assert.equal(a.ok, true);
-  const view = (await reg.getStatus(owner)).data.find((r) => r.ruleId === 'BL01');
-  assert.equal(view.stage, 'BUSINESS_APPROVED');
-  assert.equal(view.implemented, false);
-  assert.equal(view.effective, false);
-  const act = await reg.activate(owner, { ruleId: 'BL01', ruleVersion: 'V0.3.1', evidenceRef: 'TEST' }, 1);
-  assert.equal(act.code, 'PENDING_BUSINESS_RULE');
-  assert.equal((await reg.loadSnapshot('t1')).has('BL01'), false);
+  const activator = { tenantId: 't1', actorAccountId: 'varunn', roles: ['BUSINESS_RULE_OWNER'] };
+
+  // Unimplemented version must still be blocked
+  const badVer = await reg.recordDecision(owner, { ruleId: 'BL01', ruleVersion: 'V99.0', decision: 'APPROVED', evidenceRef: 'TEST' }, 0);
+  assert.equal(badVer.ok, true);
+  const viewBad = (await reg.getStatus(owner)).data.find((r) => r.ruleId === 'BL01');
+  assert.equal(viewBad.stage, 'BUSINESS_APPROVED');
+  assert.equal(viewBad.implemented, false);
+  assert.equal(viewBad.effective, false);
+  const actBad = await reg.activate(activator, { ruleId: 'BL01', ruleVersion: 'V99.0', evidenceRef: 'TEST' }, 1);
+  assert.equal(actBad.code, 'PENDING_BUSINESS_RULE');
+
+  // Implemented version ("1" or "V0.3.1") progresses to ACTIVE after independent activation
+  const goodVer = await reg.recordDecision(owner, { ruleId: 'BL01', ruleVersion: '1', decision: 'APPROVED', evidenceRef: 'TEST' }, 1);
+  assert.equal(goodVer.ok, true);
+  const viewGood = (await reg.getStatus(owner)).data.find((r) => r.ruleId === 'BL01');
+  assert.equal(viewGood.implemented, true);
+  const actGood = await reg.activate(activator, { ruleId: 'BL01', ruleVersion: '1', evidenceRef: 'TEST' }, 2);
+  assert.equal(actGood.ok, true);
+  assert.equal((await reg.loadSnapshot('t1')).has('BL01'), true);
+});
+
+test('Consolidated onboarding: batchApprove, batchRecordTechnicalAcceptance and activateAllEligible preserve existing approvals and governance', async () => {
+  const reg = new BusinessRuleRegistryService(
+    new InMemoryTenantStore('r'),
+    new InMemoryTenantStore('rh'),
+    IMPLEMENTED_RULE_VERSIONS,
+    testActivationMode('STANDARD_TWO_PERSON'),
+  );
+  const swetha = { tenantId: 't1', actorAccountId: 'swetha', roles: ['BUSINESS_RULE_OWNER'] };
+  const varunn = { tenantId: 't1', actorAccountId: 'varunn', roles: ['TECHNICAL_OWNER', 'BUSINESS_RULE_OWNER'] };
+
+  // Pre-existing BL01 v1 approval (like Swetha's live state) must be preserved and skipped by batchApprove
+  assert.equal((await reg.recordDecision(swetha, { ruleId: 'BL01', ruleVersion: '1', decision: 'APPROVED', evidenceRef: 'PRIOR-BL01' }, 0)).ok, true);
+
+  const batchApp = await reg.batchApprove(swetha, {
+    ruleIds: ['BL01', 'BL02', 'BL03', 'BL04', 'BL05', 'BL06', 'BL07'],
+    ruleVersion: '1',
+    evidenceRef: 'BATCH-EV-1',
+  });
+  assert.equal(batchApp.ok, true);
+  assert.equal(batchApp.data.skippedCount, 1); // BL01 skipped
+  assert.equal(batchApp.data.succeededCount, 6); // BL02..BL07 approved
+
+  // Same actor cannot record technical acceptance
+  const selfTech = await reg.batchRecordTechnicalAcceptance(
+    { tenantId: 't1', actorAccountId: 'swetha', roles: ['TECHNICAL_OWNER'] },
+    { verificationRef: 'SELF-TRY' },
+  );
+  assert.equal(selfTech.ok, true);
+  assert.equal(selfTech.data.blockedCount, 3); // BL04, BL05, BL07 blocked
+
+  // Varunn records technical acceptance for BL04, BL05, BL07 automatically using stored versions
+  const tech = await reg.batchRecordTechnicalAcceptance(varunn, { verificationRef: 'TECH-VER-1' });
+  assert.equal(tech.ok, true);
+  assert.equal(tech.data.succeededCount, 3);
+
+  // Varunn activates all 7 rules in dependency order; existing PRIOR-BL01 evidence is reused automatically
+  const act = await reg.activateAllEligible(varunn);
+  assert.equal(act.ok, true);
+  assert.equal(act.data.succeededCount, 7);
+  assert.equal(act.data.blockedCount, 0);
+
+  const snap = await reg.loadSnapshot('t1');
+  for (const id of ['BL01', 'BL02', 'BL03', 'BL04', 'BL05', 'BL06', 'BL07']) {
+    assert.equal(snap.has(id), true, `${id} should be active`);
+  }
+  // Re-running activateAllEligible skips all 7 cleanly
+  const act2 = await reg.activateAllEligible(varunn);
+  assert.equal(act2.data.skippedCount, 7);
+  assert.equal(act2.data.succeededCount, 0);
+});
+
+test('Controlled technical verification (BL04, BL05, BL07): requires TECHNICAL_OWNER and reports honest probe outcomes', async () => {
+  const probeStore = new InMemoryTenantStore('probe');
+  const deps = {
+    probeStore,
+    reservationStore: { readEpoch: async () => 1 },
+    policyEpochCurrent: async () => 2,
+    rovoPing: async () => ({ ok: true }),
+    jiraRequest: async () => ({ status: 200, body: '{}' }),
+    confluenceRequest: async () => ({ status: 200, body: '{}' }),
+  };
+
+  // Non-TECHNICAL_OWNER fails closed
+  const denied = await runTechnicalPlatformVerification({ tenantId: 't1', actorAccountId: 'swetha', roles: ['BUSINESS_RULE_OWNER'] }, deps);
+  assert.equal(denied.code, 'FORBIDDEN');
+
+  // TECHNICAL_OWNER passes all 3 probes when Jira/Confluence/Rovo/storage succeed
+  const okRes = await runTechnicalPlatformVerification({ tenantId: 't1', actorAccountId: 'varunn', roles: ['TECHNICAL_OWNER'] }, deps);
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.data.allPassed, true);
+  assert.ok(okRes.data.combinedVerificationRef.startsWith('TECH-LIVE-'));
+
+  // Missing Confluence installation fails BL07 honestly without faking pass
+  const noConf = await runTechnicalPlatformVerification(
+    { tenantId: 't1', actorAccountId: 'varunn', roles: ['TECHNICAL_OWNER'] },
+    { ...deps, confluenceRequest: async () => ({ status: 403, body: 'Forbidden' }) },
+  );
+  assert.equal(noConf.ok, true);
+  assert.equal(noConf.data.allPassed, false);
+  assert.equal(noConf.data.combinedVerificationRef, undefined);
+  assert.equal(noConf.data.probes.find((p) => p.ruleId === 'BL07').passed, false);
+});
+
+test('Amendment v0.3 P0: batchPropose/batchApprove parameters and batchStage/batchPublish CSVs preserve governance', async () => {
+  const reg = new ParameterRegistryService(
+    new InMemoryTenantStore('p'),
+    new InMemoryTenantStore('pe'),
+    { listUnexecutedDecisions: async () => [] },
+    { appendEvent: async () => ({ ok: true }) },
+    new InMemoryTenantStore('ep'),
+  );
+  const o1 = { tenantId: 't-p0', actorAccountId: 'swetha', roles: ['BUSINESS_RULE_OWNER'] };
+  const o2 = { tenantId: 't-p0', actorAccountId: 'varunn', roles: ['BUSINESS_RULE_OWNER'] };
+
+  const prop = await reg.batchPropose(o1, [
+    { key: 'cash.minimumBuffer', value: { kind: 'MONEY', amountMinor: '150000000', currency: 'INR' }, reason: 'Demo', evidenceRef: 'EV-1' },
+    { key: 'stock.safetyStockPolicy', value: { kind: 'ENUM', value: 'SOFT' }, reason: 'Demo', evidenceRef: 'EV-1' },
+    { key: 'unknown.key', value: { kind: 'ENUM', value: 'X' }, reason: 'Bad', evidenceRef: 'EV-1' },
+  ]);
+  assert.equal(prop.ok, true);
+  assert.equal(prop.data.succeededCount, 2);
+  assert.equal(prop.data.failedCount, 1);
+
+  // Same actor cannot approve their own proposals
+  const selfApp = await reg.batchApprove(o1);
+  assert.equal(selfApp.data.failedCount, 2);
+
+  // Second owner approves all pending together
+  const app = await reg.batchApprove(o2);
+  assert.equal(app.ok, true);
+  assert.equal(app.data.succeededCount, 2);
+  assert.equal(app.data.failedCount, 0);
+
+  // CSV schemas + batch stage + batch publish
+  const schemas = getCsvSchemas();
+  assert.equal(schemas.length, 10);
+  const ing = new IngestionService(new InMemoryTenantStore('b'), new InMemoryTenantStore('bi'), new InMemoryTenantStore('bh'));
+  const maker = { tenantId: 't-p0', actorAccountId: 'm1', roles: ['MAKER'] };
+  const checker = { tenantId: 't-p0', actorAccountId: 'c1', roles: ['CHECKER'] };
+  const staged = await ing.batchStageCsvUploads(maker, {
+    items: [
+      { reportType: 'D01_CASH', asOf: '2026-12-14', csvContent: 'accountId,asOf,currency,balanceMinor,restrictedMinor\nB1,2026-12-14,INR,100000,0\n' },
+      { reportType: 'D09_FX_RATES', asOf: '2026-12-14', csvContent: 'baseCurrency,quoteCurrency,rate,rateDate,rateType,source\nUSD,INR,84.50,2026-12-14,MARKET,RBI\n' },
+    ],
+  });
+  assert.equal(staged.ok, true);
+  assert.equal(staged.data.succeededCount, 2);
+  assert.equal((await ing.batchPublishBatches(checker)).data.succeededCount, 2);
+});
+
+test('Confluence publishing: ForgeConfluenceTransport.publishPage posts storage page and validates spaceId', async () => {
+  let seenPath = '';
+  let seenBody = '';
+  const tr = new ForgeConfluenceTransport(async (path, init) => {
+    seenPath = path;
+    seenBody = init?.body ?? '';
+    return {
+      ok: true,
+      status: 201,
+      headers: { get: () => null },
+      json: async () => ({ id: '9988', title: 'Decision Report', _links: { webui: '/spaces/FIN/pages/9988' } }),
+      text: async () => '',
+    };
+  });
+  const res = await tr.publishPage('12345', 'Decision Report', '<p>Summary</p>');
+  assert.equal(seenPath, '/wiki/api/v2/pages');
+  assert.ok(seenBody.includes('"spaceId":"12345"'));
+  assert.equal(res.id, '9988');
+  await assert.rejects(() => tr.publishPage('bad-space', 'T', '<p>x</p>'), /Invalid Confluence spaceId/);
 });
 
 test('C9: stages BUSINESS_APPROVED → IMPLEMENTED → TECHNICALLY_VALIDATED → ACTIVE; BL05 needs technical validation', async () => {
@@ -615,4 +784,90 @@ test('C8: rejected or cancelled related decisions are not aggregated', async () 
   assert.equal((await g.lifecycle.transition(maker2, { decisionId: 'R', decisionVersion: cur.decisionVersion, targetStage: 'CANCELLED' }, cur.recordVersion)).ok, true);
   state = await g.links.getLinkageState(T, 'Q');
   assert.deepEqual(state.confirmedGroup, []);
+});
+
+test('Mixed-scope bulk propose/approve: ORG + SOURCE parameters resolve in BusinessTwin and engines', async () => {
+  const { reg } = await parameterHarness();
+  const prop = await reg.batchPropose(ruleOwner, [
+    { key: 'cash.minimumBuffer', value: { kind: 'MONEY', amountMinor: '150000000', currency: 'INR' }, reason: 'Demo buffer', evidenceRef: 'CFG-1' },
+    { key: 'demand.d06ConfirmationMapping', scope: { sourceId: 'SRC-D06-DEMO' }, value: { kind: 'ENUM', value: 'ROWS_ARE_CONFIRMED_ORDERS' }, reason: 'Demo D06', evidenceRef: 'CFG-1' },
+    { key: 'd05.outstandingMeaning', scope: { sourceId: 'SRC-D05-DEMO' }, value: { kind: 'ENUM', value: 'REMAINING_UNINVOICED_COMMITMENT' }, reason: 'Demo D05', evidenceRef: 'CFG-1' },
+    { key: 'd05.receiptConfirmation', scope: { sourceId: 'SRC-D05-DEMO' }, value: { kind: 'ENUM', value: 'CONFIRMED_REPLENISHMENT' }, reason: 'Demo D05', evidenceRef: 'CFG-1' },
+  ]);
+  assert.equal(prop.ok, true, JSON.stringify(prop));
+  assert.equal(prop.data.succeededCount, 4);
+  assert.equal(prop.data.failedCount, 0);
+
+  // Independent approval of all mixed-scope pending proposals in one batch
+  const app = await reg.batchApprove(ruleOwner2);
+  assert.equal(app.ok, true, JSON.stringify(app));
+  assert.equal(app.data.succeededCount, 4);
+  assert.equal(app.data.failedCount, 0);
+
+  // Verify engines/readers resolve each source-specific setting
+  const d06Map = await reg.resolve(T, 'demand.d06ConfirmationMapping', { sourceId: 'SRC-D06-DEMO' });
+  const d05Mean = await reg.resolve(T, 'd05.outstandingMeaning', { sourceId: 'SRC-D05-DEMO' });
+  const d05Rcpt = await reg.resolve(T, 'd05.receiptConfirmation', { sourceId: 'SRC-D05-DEMO' });
+  assert.equal(d06Map.configured, true);
+  assert.equal(d06Map.parameter.value.value, 'ROWS_ARE_CONFIRMED_ORDERS');
+  assert.equal(d05Mean.configured, true);
+  assert.equal(d05Mean.parameter.value.value, 'REMAINING_UNINVOICED_COMMITMENT');
+  assert.equal(d05Rcpt.configured, true);
+  assert.equal(d05Rcpt.parameter.value.value, 'CONFIRMED_REPLENISHMENT');
+  // Unconfigured source stays unset
+  assert.equal((await reg.resolve(T, 'demand.d06ConfirmationMapping', { sourceId: 'OTHER-SRC' })).configured, false);
+});
+
+test('Historical batches (csv:D05_OPEN_PO / csv:D06_SALES_DEMAND): SOURCE scope accepts colon refs, rejects bad ids, and BusinessTwin + engines consume them', async () => {
+  const { g, reg } = await parameterHarness();
+  const ing = new IngestionService(new InMemoryTenantStore('hist-b'), new InMemoryTenantStore('hist-i'), new InMemoryTenantStore('hist-h'));
+  const twin = new BusinessTwinService(new InMemoryTenantStore('hist-s'), ing, twinSettingsReader(() => reg));
+
+  // Stage & publish historical D05 and D06 batches WITHOUT explicit sourceId (sourceRef = 'csv:D05_OPEN_PO', 'csv:D06_SALES_DEMAND')
+  assert.equal((await ing.stageCsvUpload(maker, { batchId: 'b-d01', reportType: 'D01_CASH', asOf: SYNTHETIC_AS_OF, csvContent: SYNTHETIC_CSV_D01_CASH })).ok, true);
+  assert.equal((await ing.stageCsvUpload(maker, { batchId: 'b-d04', reportType: 'D04_STOCK', asOf: SYNTHETIC_AS_OF, csvContent: SYNTHETIC_CSV_D04_STOCK })).ok, true);
+  assert.equal((await ing.stageCsvUpload(maker, { batchId: 'b-d05', reportType: 'D05_OPEN_PO', asOf: SYNTHETIC_AS_OF, csvContent: SYNTHETIC_CSV_D05_OPEN_PO })).ok, true);
+  const d06Blank = [
+    'orderId,lineId,customerId,sku,locationId,pendingQty,unit,priceMinor,deliveryDate,collectionDate,confirmationStatus,orderStatus',
+    'SO-H1,1,CUST1,RM-001,WH1,40,EA,1400000,2026-12-21,2027-01-10,,OPEN',
+  ].join('\n');
+  assert.equal((await ing.stageCsvUpload(maker, { batchId: 'b-d06', reportType: 'D06_SALES_DEMAND', asOf: SYNTHETIC_AS_OF, csvContent: d06Blank })).ok, true);
+  for (const id of ['b-d01', 'b-d04', 'b-d05', 'b-d06']) {
+    assert.equal((await ing.publishBatch(checker, id, 1)).ok, true);
+  }
+
+  const batches = await ing.listBatches(checker);
+  assert.equal(batches.ok, true);
+  const discovered = batches.data.map((b) => b.sourceId ?? b.sourceRef);
+  assert.ok(discovered.includes('csv:D05_OPEN_PO'));
+  assert.ok(discovered.includes('csv:D06_SALES_DEMAND'));
+
+  // Propose & approve mixed ORG + colon SOURCE scopes; invalid locationId with ':' still fails
+  const prop = await reg.batchPropose(ruleOwner, [
+    { key: 'cash.minimumBuffer', value: { kind: 'MONEY', amountMinor: '150000000', currency: 'INR' }, reason: 'r', evidenceRef: 'e' },
+    { key: 'demand.d06ConfirmationMapping', scope: { sourceId: 'csv:D06_SALES_DEMAND' }, value: { kind: 'ENUM', value: 'ROWS_ARE_CONFIRMED_ORDERS' }, reason: 'r', evidenceRef: 'e' },
+    { key: 'd05.outstandingMeaning', scope: { sourceId: 'csv:D05_OPEN_PO' }, value: { kind: 'ENUM', value: 'REMAINING_UNINVOICED_COMMITMENT' }, reason: 'r', evidenceRef: 'e' },
+    { key: 'd05.receiptConfirmation', scope: { sourceId: 'csv:D05_OPEN_PO' }, value: { kind: 'ENUM', value: 'CONFIRMED_REPLENISHMENT' }, reason: 'r', evidenceRef: 'e' },
+    { key: 'stock.safetyStockPolicy', scope: { locationId: 'bad:loc' }, value: { kind: 'ENUM', value: 'SOFT' }, reason: 'r', evidenceRef: 'e' },
+  ]);
+  assert.equal(prop.ok, true);
+  assert.equal(prop.data.succeededCount, 4);
+  assert.equal(prop.data.failedCount, 1);
+  assert.equal(prop.data.items[4].code, 'VALIDATION_ERROR');
+
+  const app = await reg.batchApprove(ruleOwner2);
+  assert.equal(app.ok, true);
+  assert.equal(app.data.succeededCount, 4);
+
+  // BusinessTwin resolves the SOURCE-scoped settings using batch.sourceRef fallback
+  const snap = await twin.publishSnapshot(checker, { snapshotId: 'snap-hist', asOf: SYNTHETIC_AS_OF });
+  assert.equal(snap.ok, true, JSON.stringify(snap));
+  const demandPos = snap.data.positions.find((p) => p.kind === 'DEMAND');
+  const poPos = snap.data.positions.find((p) => p.kind === 'OPEN_PO');
+  assert.equal(demandPos.sourceId, 'csv:D06_SALES_DEMAND');
+  assert.equal(demandPos.demandConfirmation, 'CONFIRMED');
+  assert.equal(demandPos.demandConfirmationSource, 'APPROVED_MAPPING');
+  assert.equal(poPos.sourceId, 'csv:D05_OPEN_PO');
+  assert.equal((await resolveD05ReceiptConfirmation(reg, T, poPos.sourceId)).confirmed, true);
+  assert.equal(snap.data.d05Interpretations?.[0]?.value, 'REMAINING_UNINVOICED_COMMITMENT');
 });

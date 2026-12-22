@@ -138,6 +138,120 @@ export function renderResult(res: ResultEnvelope, hooks: RenderHooks): HTMLEleme
     return renderFailure({ ok: false, code: 'UNEXPECTED_RESPONSE', issues: [{ field: '', message: 'The backend returned something that is not a Result.' }] });
   }
   if (!res.ok) return renderFailure(res);
-  const raw = el('details', {}, el('summary', {}, 'Raw response'), el('pre', {}, JSON.stringify(res.data, null, 2)));
-  return el('div', { class: 'success' }, el('div', { class: 'muted' }, `OK${res.version !== undefined ? ` · version ${res.version}` : ''}${res.traceId ? ` · trace ${res.traceId}` : ''}`), renderData(res.data, hooks), raw);
+
+  const summaryPills: HTMLElement[] = [];
+  let hasWarnings = false;
+  if (isRecord(res.data)) {
+    const d = res.data;
+    if (typeof d['succeededCount'] === 'number') summaryPills.push(el('span', { class: 'kpi-pill ok' }, `Succeeded: ${d['succeededCount']}`));
+    if (typeof d['skippedCount'] === 'number') summaryPills.push(el('span', { class: 'kpi-pill' }, `Skipped: ${d['skippedCount']}`));
+    if (typeof d['failedCount'] === 'number' && d['failedCount'] > 0) {
+      hasWarnings = true;
+      summaryPills.push(el('span', { class: 'kpi-pill warn' }, `Failed: ${d['failedCount']}`));
+    }
+    if (typeof d['blockedCount'] === 'number' && d['blockedCount'] > 0) {
+      hasWarnings = true;
+      summaryPills.push(el('span', { class: 'kpi-pill warn' }, `Blocked: ${d['blockedCount']}`));
+    }
+    if (typeof d['ready'] === 'boolean') {
+      if (!d['ready']) hasWarnings = true;
+      summaryPills.push(el('span', { class: `kpi-pill ${d['ready'] ? 'ok' : 'warn'}` }, d['ready'] ? 'Ready' : 'Prerequisites missing'));
+    }
+    if (typeof d['status'] === 'string') summaryPills.push(el('span', { class: 'kpi-pill' }, `Status: ${d['status']}`));
+    if (typeof d['stage'] === 'string') summaryPills.push(el('span', { class: 'kpi-pill' }, `Stage: ${d['stage']}`));
+  }
+
+  const exportBtn = el('button', { class: 'link', type: 'button' }, 'Export JSON');
+  exportBtn.addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `diffluent-result-${res.traceId ?? Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  const banner = el(
+    'div',
+    { class: `result-banner ${hasWarnings ? 'warn' : 'ok'}` },
+    el('strong', {}, hasWarnings ? 'Completed with items requiring attention' : 'Completed successfully'),
+    el('div', { class: 'kpi-row' }, ...summaryPills, exportBtn),
+  );
+
+  const chart = renderAnalyticalChart(res.data);
+
+  const raw = el(
+    'details',
+    {},
+    el('summary', {}, `Advanced technical details${res.version !== undefined ? ` · version ${res.version}` : ''}${res.traceId ? ` · trace ${res.traceId}` : ''}`),
+    el('pre', {}, JSON.stringify(res.data, null, 2)),
+  );
+  return el('div', { class: 'success' }, banner, chart, renderData(res.data, hooks), raw);
+}
+
+/** Lightweight SVG analytical bar chart for numeric series (cash events, steps, balances, or items). */
+function renderAnalyticalChart(data: unknown): HTMLElement | null {
+  if (!isRecord(data)) return null;
+  const candidateArrays = ['events', 'cashEvents', 'dailyBalances', 'positions', 'steps', 'items'] as const;
+  let series: { label: string; value: number; negative: boolean }[] = [];
+  for (const key of candidateArrays) {
+    const arr = data[key];
+    if (!Array.isArray(arr) || arr.length === 0 || !arr.every(isRecord)) continue;
+    const pts: { label: string; value: number; negative: boolean }[] = [];
+    for (const row of arr.slice(0, 14)) {
+      const num =
+        typeof row['headroomMinor'] === 'number' ? row['headroomMinor'] / 100
+        : typeof row['balanceMinor'] === 'number' ? row['balanceMinor'] / 100
+        : typeof row['amountMinor'] === 'number' ? row['amountMinor'] / 100
+        : typeof row['cashReliefMinor'] === 'number' ? row['cashReliefMinor'] / 100
+        : typeof row['minCashHeadroomMinor'] === 'number' ? row['minCashHeadroomMinor'] / 100
+        : null;
+      if (num === null) continue;
+      const lbl = String(row['date'] ?? row['decisionId'] ?? row['resourceKey'] ?? row['step'] ?? row['key'] ?? row['ruleId'] ?? pts.length + 1).slice(0, 14);
+      pts.push({ label: lbl, value: num, negative: num < 0 });
+    }
+    if (pts.length > 0) { series = pts; break; }
+  }
+  if (series.length === 0) return null;
+
+  const maxAbs = Math.max(1, ...series.map((p) => Math.abs(p.value)));
+  const w = 520;
+  const h = 120;
+  const barW = Math.max(14, Math.floor((w - 20) / series.length) - 6);
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNs, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${w} ${h + 24}`);
+  svg.setAttribute('class', 'chart-svg');
+  svg.setAttribute('height', '130');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'Analytical metrics chart');
+
+  series.forEach((p, idx) => {
+    const barH = Math.max(4, Math.round((Math.abs(p.value) / maxAbs) * (h - 20)));
+    const x = 10 + idx * (barW + 6);
+    const y = h - barH;
+    const rect = document.createElementNS(svgNs, 'rect');
+    rect.setAttribute('x', String(x));
+    rect.setAttribute('y', String(y));
+    rect.setAttribute('width', String(barW));
+    rect.setAttribute('height', String(barH));
+    rect.setAttribute('rx', '3');
+    rect.setAttribute('fill', p.negative ? '#D96B28' : '#17A46B');
+    const title = document.createElementNS(svgNs, 'title');
+    title.textContent = `${p.label}: ${p.value.toLocaleString()}`;
+    rect.append(title);
+    svg.append(rect);
+
+    const text = document.createElementNS(svgNs, 'text');
+    text.setAttribute('x', String(x + barW / 2));
+    text.setAttribute('y', String(h + 14));
+    text.setAttribute('text-anchor', 'middle');
+    text.setAttribute('font-size', '9');
+    text.setAttribute('fill', '#101C24');
+    text.textContent = p.label.slice(0, 7);
+    svg.append(text);
+  });
+
+  return el('div', { class: 'card' }, el('div', { class: 'muted' }, 'Analytical summary chart (hover bars for values)'), svg);
 }

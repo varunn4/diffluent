@@ -26,8 +26,12 @@
           <h1 id="decision-heading">Command Centre</h1>
           <div class="muted">Every stage, figure and status below comes from the backend.</div>
         </div>
-        <span class="pill" id="stage-pill">Loading…</span>
+        <div class="row">
+          <button class="secondary" type="button" id="bell-btn">Pending actions (0)</button>
+          <span class="pill" id="stage-pill">Loading…</span>
+        </div>
       </header>
+      <section id="inbox-panel" class="card" hidden></section>
 
       <form class="context-bar" id="ctx-form" aria-label="Decision context">
         <label for="ctx-decisionId">Decision id<input id="ctx-decisionId" autocomplete="off" /></label>

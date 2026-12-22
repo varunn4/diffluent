@@ -143,6 +143,10 @@ export interface GrossProfitResult {
   readonly grossProfitMinor: number | null;
   /** Gross margin in basis points (30% = 3000); null when revenue is 0 or GP is unavailable. */
   readonly grossMarginBp: number | null;
+  /** Provisional GP when only optional landed-cost components (freight/discount/tax) are unstated; null otherwise. */
+  readonly provisionalGrossProfitMinor?: number | null;
+  readonly provisionalGrossMarginBp?: number | null;
+  readonly provisionalBasis?: 'EXCLUDING_UNSTATED_LANDED_COST_COMPONENTS' | null;
   /** Units on hand, EXCLUDING returned units whose treatment is pending (listed separately). */
   readonly closingInventoryQty: number | null;
   /** Returned units whose condition is UNKNOWN: no treatment can be applied (GP unavailable). */
@@ -333,6 +337,13 @@ export function computeGrossProfit(input: GrossProfitInput): Result<GrossProfitR
     const uniqueMissing = Array.from(new Set(missing));
     const gp = available ? revenue - cogs : null;
     const margin = gp === null || revenue === 0 ? null : divRoundSigned(gp * 10000, revenue);
+    const onlyLandedMissing =
+      !available &&
+      uniqueMissing.length > 0 &&
+      uniqueMissing.every((m) => /\.(freight|purchaseDiscount|nonRecoverableTax)$/.test(m));
+    const provisionalGp = onlyLandedMissing ? revenue - cogs : null;
+    const provisionalMargin =
+      provisionalGp === null || revenue === 0 ? null : divRoundSigned(provisionalGp * 10000, revenue);
     return okResult(
       {
         engineVersion: 'm07-gp-v0.4',
@@ -342,6 +353,9 @@ export function computeGrossProfit(input: GrossProfitInput): Result<GrossProfitR
         cogsMinor: available ? cogs : null,
         grossProfitMinor: gp,
         grossMarginBp: margin,
+        provisionalGrossProfitMinor: provisionalGp,
+        provisionalGrossMarginBp: provisionalMargin,
+        provisionalBasis: onlyLandedMissing ? 'EXCLUDING_UNSTATED_LANDED_COST_COMPONENTS' : null,
         closingInventoryQty: input.openingInventory ? Number(qty) : null,
         returnedUnitsPendingTreatment,
         closingInventoryCostMinor: available ? Number(cost) : null,

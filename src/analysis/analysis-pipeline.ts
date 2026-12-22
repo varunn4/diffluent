@@ -763,15 +763,23 @@ export class AnalysisPipelineService {
     const gpStep = this.grossProfitStep(d, snap, stock, stockResult, stockSettings.planningHorizonEnd, base?.currency, rules);
     steps.push(gpStep);
     // M12 ranking by economic benefit: GP of each candidate quantity, from the same M07 engine.
-    const gpOut = gpStep.status === 'OK' ? (gpStep.output as { baseline: GrossProfitResult }) : null;
+    const gpOut = gpStep.output as { baseline: GrossProfitResult; provisionalIncrementalGrossProfitMinor?: number | null } | undefined;
+    const gpBaselineVal =
+      gpStep.status === 'OK' && gpOut
+        ? gpOut.baseline.grossProfitMinor
+        : gpOut?.provisionalIncrementalGrossProfitMinor !== null && gpOut?.provisionalIncrementalGrossProfitMinor !== undefined
+          ? (gpOut.baseline.grossProfitMinor ?? gpOut.baseline.provisionalGrossProfitMinor ?? null)
+          : null;
     const gpForQty = (qty: number): number | null => {
-      if (!gpOut || stock.safetyStock === undefined) return null;
+      if (gpBaselineVal === null || stock.safetyStock === undefined) return null;
       const r = classifyStockOut(stockInputFor(qty));
       if (!r.ok) return null;
       const g = this.grossProfitStep(d, snap, stock, r.data, stockSettings.planningHorizonEnd, base?.currency, rules, qty);
-      return g.status === 'OK' ? (g.output as { withDecision: GrossProfitResult }).withDecision.grossProfitMinor : null;
+      const w = (g.output as { withDecision: GrossProfitResult } | undefined)?.withDecision;
+      if (!w) return null;
+      return g.status === 'OK' ? w.grossProfitMinor : (w.grossProfitMinor ?? w.provisionalGrossProfitMinor ?? null);
     };
-    const gp = { baseline: gpOut ? gpOut.baseline.grossProfitMinor : null, forQty: gpForQty };
+    const gp = { baseline: gpBaselineVal, forQty: gpForQty };
 
     // ---- collision (M11, BL01 + BL02) -------------------------------------------------------
     const collisionBuild = this.collisionInputs(d, snap, stock, stockSettings.planningHorizonEnd, projection, cashInput, portfolio.inFlight, decision);
@@ -786,7 +794,17 @@ export class AnalysisPipelineService {
         if (!r.ok) steps.push(engineFailure('collision', 'M11', r));
         else {
           collision = r.data;
-          steps.push({ step: 'collision', module: 'M11', status: 'OK', reasons: [r.data.combinedFeasible ? 'COMBINED_FEASIBLE' : 'COLLISION_DETECTED', ...collisionBuild.notes], output: r.data });
+          steps.push({
+            step: 'collision',
+            module: 'M11',
+            status: 'OK',
+            reasons: [
+              r.data.combinedFeasible ? 'COMBINED_FEASIBLE' : 'COLLISION_DETECTED',
+              ...(r.data.capacityStatus === 'UNVERIFIED' ? ['CAPACITY_UNVERIFIED'] : []),
+              ...collisionBuild.notes,
+            ],
+            output: r.data,
+          });
         }
       } catch (err) {
         steps.push({ step: 'collision', module: 'M11', status: 'FAILED', reasons: [`ENGINE_ERROR: ${err instanceof Error ? err.message : String(err)}`] });
@@ -861,12 +879,34 @@ export class AnalysisPipelineService {
     if (!withDecision.ok) return engineFailure(step, 'M07', withDecision);
     const incremental = incrementalGrossProfit(baseline.data, withDecision.data);
     const missing = Array.from(new Set([...baseline.data.missing, ...withDecision.data.missing]));
-    const output: { baseline: GrossProfitResult; withDecision: GrossProfitResult; incrementalGrossProfitMinor: number | null } = { baseline: baseline.data, withDecision: withDecision.data, incrementalGrossProfitMinor: incremental };
+    const baseProv = baseline.data.grossProfitMinor ?? baseline.data.provisionalGrossProfitMinor ?? null;
+    const withProv = withDecision.data.grossProfitMinor ?? withDecision.data.provisionalGrossProfitMinor ?? null;
+    const provisionalIncremental =
+      incremental === null && reasons.length === 0 && baseProv !== null && withProv !== null
+        ? withProv - baseProv
+        : null;
+    const output: {
+      baseline: GrossProfitResult;
+      withDecision: GrossProfitResult;
+      incrementalGrossProfitMinor: number | null;
+      provisionalIncrementalGrossProfitMinor?: number | null;
+    } = {
+      baseline: baseline.data,
+      withDecision: withDecision.data,
+      incrementalGrossProfitMinor: incremental,
+      ...(provisionalIncremental !== null ? { provisionalIncrementalGrossProfitMinor: provisionalIncremental } : {}),
+    };
     return {
       step,
       module: 'M07',
       status: incremental === null || reasons.length > 0 ? 'INCOMPLETE' : 'OK',
-      reasons: [...reasons, ...missing.map((m) => `MISSING: ${m}`)],
+      reasons: [
+        ...reasons,
+        ...(provisionalIncremental !== null
+          ? ['PROVISIONAL_GP_AVAILABLE: computed excluding unstated landed-cost components (freight, purchaseDiscount, nonRecoverableTax).']
+          : []),
+        ...missing.map((m) => `MISSING: ${m}`),
+      ],
       output,
     };
   }
@@ -900,22 +940,25 @@ export class AnalysisPipelineService {
     else budgetFreeMinor = budgets[0]!.budgetFreeMinor;
 
     // Capacity: one recorded capacity resource at the location, in the unit D04 spacePerUnit uses.
+    // Missing capacity does NOT block financial collision analysis; it is reported separately as UNVERIFIED.
     let warehouseCapacity: number | undefined;
+    const capacityReasons: string[] = [];
     if (stock.locationId) {
       const caps = snap.positions.filter((p) => p.kind === 'CAPACITY' && p.locationId === stock.locationId);
       const free = caps.length === 1 ? freeCapacity(caps[0]!) : null;
-      if (caps.length !== 1) reasons.push(caps.length === 0 ? `CAPACITY_UNKNOWN: no capacity is recorded for ${stock.locationId}.` : `CAPACITY_AMBIGUOUS: ${caps.length} capacity resources at ${stock.locationId}.`);
-      else if (!free || !stock.position?.spacePerUnit) reasons.push(`CAPACITY_UNUSABLE: capacity at ${stock.locationId} needs maximum, used and the SKU's space per unit.`);
+      if (caps.length !== 1) capacityReasons.push(caps.length === 0 ? `CAPACITY_UNKNOWN: no capacity is recorded for ${stock.locationId}.` : `CAPACITY_AMBIGUOUS: ${caps.length} capacity resources at ${stock.locationId}.`);
+      else if (!free || !stock.position?.spacePerUnit) capacityReasons.push(`CAPACITY_UNUSABLE: capacity at ${stock.locationId} needs maximum, used and the SKU's space per unit.`);
       else {
         const fit = unitsThatFit(free.max, free.used, stock.position.spacePerUnit);
-        if (fit === null || !stock.opening) reasons.push('CAPACITY_UNUSABLE: capacity figures are not valid decimals.');
+        if (fit === null || !stock.opening) capacityReasons.push('CAPACITY_UNUSABLE: capacity figures are not valid decimals.');
         else {
           warehouseCapacity = Math.max(0, stock.opening.qty + fit);
           notes.push(`CAPACITY: ${stock.opening.qty} on hand + ${fit} more units fit (${free.max} − ${free.used}) / ${stock.position.spacePerUnit}.`);
         }
       }
     }
-    if (reasons.length > 0 || !projection || !cashInput || !horizonEnd || budgetFreeMinor === undefined || warehouseCapacity === undefined) return { ok: false, reasons };
+    if (reasons.length > 0 || !projection || !cashInput || !horizonEnd || budgetFreeMinor === undefined) return { ok: false, reasons: [...reasons, ...capacityReasons] };
+    if (capacityReasons.length > 0) notes.push(...capacityReasons, 'CAPACITY_UNVERIFIED: financial collision ran independently; warehouse capacity is unverified.');
 
     const dataDate = snap.asOf;
     const self = proposedPayments(projection, d.decisionId);
@@ -959,7 +1002,7 @@ export class AnalysisPipelineService {
         cashBufferMinor: projection.bufferMinor!,
         budgetFreeMinor,
         openingStock: stock.opening!.qty,
-        warehouseCapacity,
+        ...(warehouseCapacity !== undefined ? { warehouseCapacity } : {}),
         safetyStock: stock.safetyStock!,
         baselineCashEvents,
         baselineStockEvents,

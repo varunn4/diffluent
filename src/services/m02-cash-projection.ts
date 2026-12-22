@@ -236,7 +236,7 @@ export function projectCash(input: CashProjectionInput): CashProjection {
   const entities = Array.from(new Set(cash.map((p) => p.legalEntityId).filter((e): e is string => e !== undefined))).sort();
   let entity = input.legalEntityId;
   if (!entity) {
-    if (entities.length === 1 && cash.every((p) => p.legalEntityId !== undefined)) entity = entities[0];
+    if (entities.length === 1) entity = entities[0];
     else if (entities.length > 1) reasons.push({ code: 'LEGAL_ENTITY_AMBIGUOUS', message: `The data has ${entities.length} legal entities; the decision must name its paying entity.` });
   } else if (!entities.includes(entity)) {
     reasons.push({ code: 'LEGAL_ENTITY_NO_CASH', message: `No cash account is recorded for legal entity ${entity}.` });

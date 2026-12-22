@@ -14,7 +14,7 @@ export interface OperationalSimInput {
   readonly decisionVersionId: string;
   readonly scenarioId: string;
   readonly openingStock: number;
-  readonly warehouseCapacity: number;
+  readonly warehouseCapacity?: number;
   readonly safetyStock: number;
   readonly events: readonly StockEvent[];
   readonly approvedRules?: ApprovedRulesMap;
@@ -27,6 +27,7 @@ export interface OperationalRunResult {
   readonly fulfilledUnits: number;
   readonly unmetDemandUnits: number;
   readonly capacityBreached: boolean;
+  readonly capacityStatus?: 'VERIFIED' | 'UNVERIFIED';
   readonly safetyStockBreached: boolean;
 }
 
@@ -76,7 +77,8 @@ export function runOperationalSimulation(input: OperationalSimInput): Result<Ope
       endingStock: stock,
       fulfilledUnits,
       unmetDemandUnits,
-      capacityBreached: peakStock > input.warehouseCapacity,
+      capacityBreached: input.warehouseCapacity !== undefined ? peakStock > input.warehouseCapacity : false,
+      capacityStatus: input.warehouseCapacity !== undefined ? 'VERIFIED' : 'UNVERIFIED',
       safetyStockBreached,
     },
     1,

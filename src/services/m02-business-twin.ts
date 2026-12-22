@@ -288,7 +288,7 @@ export class BusinessTwinService {
       for (const batch of batches) {
         // D08 demand history feeds forecasting (M10); it is not a resource position.
         if (batch.reportType === 'D08_DEMAND_HISTORY') continue;
-        const src = batch.sourceId;
+        const src = batch.sourceId ?? batch.sourceRef;
         let mapping: { mapping: DemandConfirmationMapping; settingRef: string } | undefined;
         let d05: { interpretation: D05Interpretation; settingRef: string } | undefined;
         if (batch.reportType === 'D06_SALES_DEMAND' && this.settings) {
@@ -557,7 +557,7 @@ export class BusinessTwinService {
         sourceRef: 'm02:twin-publish',
         asOf: dataDate,
         sourceBatchIds: batches.map((b) => b.id),
-        sourceBatches: batches.map((b) => ({ batchId: b.id, reportType: b.reportType, ...(b.sourceId ? { sourceId: b.sourceId } : {}), asOf: b.asOf, contentHash: b.contentHash, partial: !!b.partialAcceptance })),
+        sourceBatches: batches.map((b) => ({ batchId: b.id, reportType: b.reportType, ...((b.sourceId ?? b.sourceRef) ? { sourceId: b.sourceId ?? b.sourceRef } : {}), asOf: b.asOf, contentHash: b.contentHash, partial: !!b.partialAcceptance })),
         positions,
         coverage: {
           presentReportTypes: Array.from(present),

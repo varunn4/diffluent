@@ -487,10 +487,13 @@ export function scopeKey(def: ParameterDefinition, scope: ParameterScope | undef
   const cp = scope?.counterpartyId?.trim() || undefined;
   const cur = scope?.currency?.trim() || undefined;
   const jur = scope?.jurisdiction?.trim() || undefined;
-  for (const part of [loc, sku, src, cp, cur, jur]) {
+  for (const part of [loc, sku, cp, cur, jur]) {
     if (part !== undefined && !/^[A-Za-z0-9._-]{1,100}$/.test(part)) {
       throw new DiffluentError('VALIDATION_ERROR', 'Scope identifiers may contain letters, digits, ".", "_" and "-" only.');
     }
+  }
+  if (src !== undefined && !/^[A-Za-z0-9.:_-]{1,100}$/.test(src)) {
+    throw new DiffluentError('VALIDATION_ERROR', 'Source scope identifiers may contain letters, digits, ".", "_", "-" and ":" only.');
   }
   if (cur || jur) {
     if (loc || sku || src || cp || (cur && jur)) {
@@ -1040,6 +1043,199 @@ export class ParameterRegistryService {
       { store: this.history, record: event, expectedVersion: 0 },
       ...extra,
     ]);
+  }
+
+  /**
+   * Consolidated configuration: propose multiple parameters in one request, automatically
+   * looking up current recordVersion and previous active value while preserving audit trails.
+   */
+  async batchPropose(
+    authInput: Partial<TenantContext> | undefined,
+    items: readonly {
+      readonly key: string;
+      readonly scope?: ParameterScope;
+      readonly value: ParameterValue;
+      readonly reason: string;
+      readonly evidenceRef: string;
+    }[],
+  ): Promise<Result<{
+    readonly items: readonly {
+      readonly key: string;
+      readonly scopeKey: string;
+      readonly outcome: 'PROPOSED' | 'FAILED';
+      readonly recordVersion?: number;
+      readonly previousValue?: ParameterValue;
+      readonly proposedValue: ParameterValue;
+      readonly code?: string;
+      readonly reason?: string;
+    }[];
+    readonly succeededCount: number;
+    readonly failedCount: number;
+  }>> {
+    const traceId = newTraceId();
+    try {
+      const auth = requireAuthenticatedContext(authInput);
+      requireAnyRole(auth, ['BUSINESS_RULE_OWNER']);
+      if (!Array.isArray(items) || items.length === 0) {
+        return errResult('VALIDATION_ERROR', [{ field: 'items', message: 'Provide at least one parameter change to propose.' }], traceId);
+      }
+      const results: {
+        readonly key: string;
+        readonly scopeKey: string;
+        readonly outcome: 'PROPOSED' | 'FAILED';
+        readonly recordVersion?: number;
+        readonly previousValue?: ParameterValue;
+        readonly proposedValue: ParameterValue;
+        readonly code?: string;
+        readonly reason?: string;
+      }[] = [];
+      for (const item of items) {
+        const def = parameterDefinition(item.key);
+        if (!def) {
+          results.push({ key: item.key, scopeKey: 'UNKNOWN', outcome: 'FAILED', proposedValue: item.value, code: 'VALIDATION_ERROR', reason: `Unknown parameter: ${item.key}` });
+          continue;
+        }
+        let sKey = 'ORG';
+        try {
+          sKey = scopeKey(def, item.scope).key;
+        } catch (err) {
+          results.push({ key: item.key, scopeKey: 'INVALID', outcome: 'FAILED', proposedValue: item.value, code: 'VALIDATION_ERROR', reason: err instanceof Error ? err.message : String(err) });
+          continue;
+        }
+        const existing = await this.store.get(auth.tenantId, `${def.key}:${sKey}`);
+        const res = await this.proposeChange(authInput, item, existing?.recordVersion ?? 0);
+        if (res.ok) {
+          results.push({
+            key: item.key,
+            scopeKey: sKey,
+            outcome: 'PROPOSED',
+            recordVersion: res.data.recordVersion,
+            previousValue: existing?.active?.value,
+            proposedValue: item.value,
+          });
+        } else {
+          results.push({
+            key: item.key,
+            scopeKey: sKey,
+            outcome: 'FAILED',
+            previousValue: existing?.active?.value,
+            proposedValue: item.value,
+            code: res.code,
+            reason: res.issues[0]?.message ?? res.code,
+          });
+        }
+      }
+      return okResult(
+        {
+          items: results,
+          succeededCount: results.filter((r) => r.outcome === 'PROPOSED').length,
+          failedCount: results.filter((r) => r.outcome === 'FAILED').length,
+        },
+        1,
+        traceId,
+      );
+    } catch (err) {
+      return errorToResult(err, traceId);
+    }
+  }
+
+  /**
+   * Consolidated independent approval: approves all (or selected) pending parameter proposals
+   * using their stored recordVersion, preserving proposer != approver and policy epoch bumps.
+   */
+  async batchApprove(
+    authInput: Partial<TenantContext> | undefined,
+    items?: readonly { readonly key: string; readonly scope?: ParameterScope }[],
+  ): Promise<Result<{
+    readonly items: readonly {
+      readonly key: string;
+      readonly scopeKey: string;
+      readonly outcome: 'APPROVED' | 'SKIPPED' | 'FAILED';
+      readonly recordVersion?: number;
+      readonly previousValue?: ParameterValue;
+      readonly proposedValue?: ParameterValue;
+      readonly code?: string;
+      readonly reason?: string;
+    }[];
+    readonly succeededCount: number;
+    readonly skippedCount: number;
+    readonly failedCount: number;
+  }>> {
+    const traceId = newTraceId();
+    try {
+      const auth = requireAuthenticatedContext(authInput);
+      requireAnyRole(auth, ['BUSINESS_RULE_OWNER']);
+      const targets: { key: string; scope?: ParameterScope; scopeKey: string; existing?: ParameterSettingRecord }[] = [];
+      if (items && items.length > 0) {
+        for (const it of items) {
+          const def = parameterDefinition(it.key);
+          if (!def) {
+            targets.push({ key: it.key, scope: it.scope, scopeKey: 'UNKNOWN' });
+            continue;
+          }
+          const sk = scopeKey(def, it.scope).key;
+          const existing = await this.store.get(auth.tenantId, `${def.key}:${sk}`);
+          targets.push({ key: it.key, scope: it.scope, scopeKey: sk, existing: existing ?? undefined });
+        }
+      } else {
+        const all = await this.store.listByTenant(auth.tenantId);
+        for (const rec of all) {
+          if (rec.pending) targets.push({ key: rec.key, scope: rec.scope, scopeKey: rec.scopeKey, existing: rec });
+        }
+      }
+
+      const results: {
+        readonly key: string;
+        readonly scopeKey: string;
+        readonly outcome: 'APPROVED' | 'SKIPPED' | 'FAILED';
+        readonly recordVersion?: number;
+        readonly previousValue?: ParameterValue;
+        readonly proposedValue?: ParameterValue;
+        readonly code?: string;
+        readonly reason?: string;
+      }[] = [];
+
+      for (const t of targets) {
+        if (!t.existing?.pending) {
+          results.push({ key: t.key, scopeKey: t.scopeKey, outcome: 'SKIPPED', reason: 'No pending change awaiting approval.' });
+          continue;
+        }
+        const res = await this.approveChange(authInput, { key: t.key, scope: t.scope }, t.existing.recordVersion);
+        if (res.ok) {
+          results.push({
+            key: t.key,
+            scopeKey: t.scopeKey,
+            outcome: 'APPROVED',
+            recordVersion: res.data.setting.recordVersion,
+            previousValue: t.existing.active?.value,
+            proposedValue: t.existing.pending.value,
+          });
+        } else {
+          results.push({
+            key: t.key,
+            scopeKey: t.scopeKey,
+            outcome: 'FAILED',
+            previousValue: t.existing.active?.value,
+            proposedValue: t.existing.pending.value,
+            code: res.code,
+            reason: res.issues[0]?.message ?? res.code,
+          });
+        }
+      }
+
+      return okResult(
+        {
+          items: results,
+          succeededCount: results.filter((r) => r.outcome === 'APPROVED').length,
+          skippedCount: results.filter((r) => r.outcome === 'SKIPPED').length,
+          failedCount: results.filter((r) => r.outcome === 'FAILED').length,
+        },
+        1,
+        traceId,
+      );
+    } catch (err) {
+      return errorToResult(err, traceId);
+    }
   }
 }
 

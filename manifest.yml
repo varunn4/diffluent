@@ -205,9 +205,9 @@ permissions:
     - read:jira-work
     # write:jira-work: M18/M26 execution tasks created by the app through the outbox.
     - write:jira-work
-    # read:page:confluence: M26 evidence references, read as the calling user (v2 pages API).
-    # Requires the app to be installed on the site's Confluence too — live-verification item.
+    # read:page:confluence / write:page:confluence: M26 evidence & report publishing as the calling user (v2 pages API).
     - read:page:confluence
+    - write:page:confluence
     - storage:app
 app:
   runtime:

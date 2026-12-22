@@ -34,6 +34,7 @@ export interface CollisionReport {
   readonly combinedBudgetGapMinor: number;
   readonly combinedPeakStock: number;
   readonly combinedCapacityBreached: boolean;
+  readonly capacityStatus?: 'VERIFIED' | 'UNVERIFIED';
   /** V0.3.1: demand and headroom figures used by M12 ranking (no new rule; read from M07/M08). */
   readonly combinedDemandUnits: number;
   readonly combinedUnmetDemandUnits: number;
@@ -52,7 +53,7 @@ export function detectCollisions(input: {
   readonly cashBufferMinor: number;
   readonly budgetFreeMinor: number;
   readonly openingStock: number;
-  readonly warehouseCapacity: number;
+  readonly warehouseCapacity?: number;
   readonly safetyStock: number;
   readonly baselineCashEvents: readonly DatedCashEvent[];
   readonly baselineStockEvents: readonly StockEvent[];
@@ -147,6 +148,7 @@ export function detectCollisions(input: {
       combinedBudgetGapMinor: combined.budgetGap,
       combinedPeakStock: combined.peakStock,
       combinedCapacityBreached: combined.capacityBreached,
+      capacityStatus: input.warehouseCapacity !== undefined ? 'VERIFIED' : 'UNVERIFIED',
       combinedDemandUnits: combined.demandUnits,
       combinedUnmetDemandUnits: combined.unmetDemand,
       combinedMinHeadroomMinor: combined.minHeadroom,

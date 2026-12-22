@@ -412,3 +412,41 @@ test('G/M14: comparisons read persisted runs only, on one snapshot version and p
   assert.equal((await h.pipeline.compareAnalyses(viewer, [re.analysisId])).code, 'VALIDATION_ERROR'); // one run, no scenarios
   assert.equal((await h.pipeline.compareAnalyses({ tenantId: 't-other', actorAccountId: 'x', roles: ['VIEWER'] }, [rc.analysisId, re.analysisId])).code, 'NOT_FOUND');
 });
+
+test('Progressive analysis (Swetha 2026-12-22): omitted landedCost gives provisional GP, unknown demand qualifies M08, missing capacity does not block M11/M12', async () => {
+  const d06WithUnknown = [
+    'orderId,lineId,customerId,sku,locationId,pendingQty,unit,priceMinor,deliveryDate,collectionDate,confirmationStatus,orderStatus,currency,expectedReturnsQty',
+    'SO-1,1,CUST1,RM-001,WH1,100,EA,1400000,2026-12-21,2027-01-10,CONFIRMED,OPEN,INR,0',
+    'SO-2,1,CUST1,RM-001,WH1,50,EA,1400000,2026-12-28,2027-01-17,,OPEN,INR,0',
+  ].join('\n');
+  const h = await harness({ capacity: false, d06: d06WithUnknown });
+  // Large payment causes a cash/budget collision even though capacity is missing and landedCost is omitted.
+  const d = await draft(h, 'D-PROG', { quantity: '850', payments: [{ date: '2026-12-22', amountMinor: 85 * L }], landedCost: undefined });
+  const rec = (await h.pipeline.runAnalysis(maker, { decisionId: 'D-PROG', decisionVersion: d.recordVersion })).data;
+
+  // M08: QUALIFIED_FEASIBLE (not unqualified FEASIBLE) when unknown-confirmation demand is excluded
+  const so = stepOf(rec, 'stock-out');
+  assert.equal(so.status, 'OK');
+  assert.equal(so.output.classification, 'QUALIFIED_FEASIBLE');
+  assert.deepEqual(so.output.unknownConfirmationOrderIdsExcluded, ['DEMAND:SO-2:1']);
+
+  // M07: preserves INCOMPLETE + grossProfitMinor=null, while exposing provisional GP excluding unstated landed costs
+  const gp = stepOf(rec, 'gross-profit');
+  assert.equal(gp.status, 'INCOMPLETE');
+  assert.equal(gp.output.incrementalGrossProfitMinor, null);
+  assert.ok(typeof gp.output.provisionalIncrementalGrossProfitMinor === 'number');
+  assert.ok(gp.reasons.some((r) => r.startsWith('PROVISIONAL_GP_AVAILABLE')));
+
+  // M11: missing capacity does NOT block financial collision; reported as UNVERIFIED
+  const col = stepOf(rec, 'collision');
+  assert.equal(col.status, 'OK');
+  assert.equal(col.output.capacityStatus, 'UNVERIFIED');
+  assert.equal(col.output.combinedFeasible, false);
+  assert.ok(col.reasons.includes('CAPACITY_UNVERIFIED'));
+  assert.ok(col.reasons.some((r) => r.startsWith('CAPACITY_UNKNOWN')));
+
+  // M12: repair runs on the financial collision even when capacity is unverified
+  const rep = stepOf(rec, 'repair');
+  assert.equal(rep.status, 'OK');
+  assert.ok(rep.output.rankedFeasible.length > 0);
+});

@@ -75,6 +75,7 @@ export interface StockOutInput {
 
 export type StockOutClassification =
   | 'FEASIBLE'
+  | 'QUALIFIED_FEASIBLE'
   | 'FEASIBLE_WITH_PRE_EXISTING_SHORTAGE'
   | 'CONDITIONAL_IMPROVEMENT'
   | 'BLOCKED'
@@ -86,7 +87,8 @@ export type StockOutReason =
   | 'CREATES_OR_WORSENS_SHORTAGE'
   | 'HARD_SAFETY_STOCK'
   | 'SAFETY_POLICY_NOT_CONFIGURED'
-  | 'RESIDUAL_SHORTAGE';
+  | 'RESIDUAL_SHORTAGE'
+  | 'UNKNOWN_CONFIRMATION_DEMAND_EXCLUDED';
 
 export type StockOutWarning =
   | 'ZERO_STOCK'
@@ -229,7 +231,12 @@ export function classifyStockOut(input: StockOutInput): Result<StockOutResult> {
       classification = 'FEASIBILITY_UNAVAILABLE';
       reasons.push('SAFETY_POLICY_NOT_CONFIGURED');
     } else if (withDecision.unmetRequiredUnits === 0) {
-      classification = 'FEASIBLE';
+      if (unknownConfirmationOrderIdsExcluded.length > 0) {
+        classification = 'QUALIFIED_FEASIBLE';
+        reasons.push('UNKNOWN_CONFIRMATION_DEMAND_EXCLUDED');
+      } else {
+        classification = 'FEASIBLE';
+      }
     } else if (withDecision.unmetRequiredUnits < baseline.unmetRequiredUnits) {
       classification = 'CONDITIONAL_IMPROVEMENT';
       reasons.push('RESIDUAL_SHORTAGE');
@@ -301,6 +308,12 @@ export function stockOutAllowsProceeding(
     }
     case 'FEASIBLE_WITH_PRE_EXISTING_SHORTAGE':
       return { allowed: true, conditional: false, message: 'Not rejected; a pre-existing shortage is reported separately and full feasibility is not certified.' };
+    case 'QUALIFIED_FEASIBLE':
+      return {
+        allowed: true,
+        conditional: true,
+        message: `Qualified: confirmed demand is met, but ${result.uncertainDemandUnits} unit(s) of uncertain-confirmation demand (${result.unknownConfirmationOrderIdsExcluded.join(', ')}) were excluded.`,
+      };
     case 'FEASIBLE':
       return { allowed: true, conditional: false, message: 'Required demand is met.' };
   }

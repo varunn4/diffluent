@@ -103,7 +103,7 @@ export function generateRepairCandidates(input: {
   readonly cashBufferMinor: number;
   readonly budgetFreeMinor: number;
   readonly openingStock: number;
-  readonly warehouseCapacity: number;
+  readonly warehouseCapacity?: number;
   readonly safetyStock: number;
   readonly baselineCashEvents: readonly DatedCashEvent[];
   readonly baselineStockEvents: readonly StockEvent[];

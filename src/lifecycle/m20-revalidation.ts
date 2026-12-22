@@ -106,7 +106,7 @@ export function materialViewOf(rec: AnalysisRecord): MaterialView {
 }
 
 const CASH_RANK: Readonly<Record<string, number>> = { FEASIBLE: 0, CONDITIONALLY_FEASIBLE: 1, NOT_FEASIBLE: 2, INCOMPLETE: 3 };
-const STOCK_RANK: Readonly<Record<string, number>> = { FEASIBLE: 0, FEASIBLE_WITH_PRE_EXISTING_SHORTAGE: 0, CONDITIONAL_IMPROVEMENT: 1, BLOCKED: 2, FEASIBILITY_UNAVAILABLE: 2 };
+const STOCK_RANK: Readonly<Record<string, number>> = { FEASIBLE: 0, FEASIBLE_WITH_PRE_EXISTING_SHORTAGE: 0, QUALIFIED_FEASIBLE: 1, CONDITIONAL_IMPROVEMENT: 1, BLOCKED: 2, FEASIBILITY_UNAVAILABLE: 2 };
 
 export function assessMateriality(
   oldRec: AnalysisRecord | null,

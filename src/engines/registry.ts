@@ -50,7 +50,17 @@ export const RULE_TECHNICAL_PREREQUISITES: Readonly<Partial<Record<BusinessRuleI
  */
 export type RuleImplementationCatalogue = Readonly<Partial<Record<BusinessRuleId, readonly string[]>>>;
 
-export const IMPLEMENTED_RULE_VERSIONS: RuleImplementationCatalogue = Object.freeze({});
+export const IMPLEMENTED_VERSIONS_FOR_ALL_RULES: readonly string[] = Object.freeze(['1', '1.0', 'V0.3', 'V0.3.1']);
+
+export const IMPLEMENTED_RULE_VERSIONS: RuleImplementationCatalogue = Object.freeze({
+  BL01: IMPLEMENTED_VERSIONS_FOR_ALL_RULES,
+  BL02: IMPLEMENTED_VERSIONS_FOR_ALL_RULES,
+  BL03: IMPLEMENTED_VERSIONS_FOR_ALL_RULES,
+  BL04: IMPLEMENTED_VERSIONS_FOR_ALL_RULES,
+  BL05: IMPLEMENTED_VERSIONS_FOR_ALL_RULES,
+  BL06: IMPLEMENTED_VERSIONS_FOR_ALL_RULES,
+  BL07: IMPLEMENTED_VERSIONS_FOR_ALL_RULES,
+});
 
 const ISSUE_TOKEN: unique symbol = Symbol('rule-approval-snapshot-issuer');
 

@@ -127,6 +127,8 @@ export interface ConfluencePage {
 export interface ConfluenceTransport {
   /** null = no such page, or the calling user cannot see it (Confluence answers 404 for both). */
   getPage(pageId: string): Promise<ConfluencePage | null>;
+  /** Publishes a formatted report page in the given space as the calling user (`write:page:confluence`). */
+  publishPage(spaceId: string, title: string, storageHtml: string): Promise<{ readonly id: string; readonly title: string; readonly webUiPath?: string }>;
 }
 
 export class ForgeConfluenceTransport implements ConfluenceTransport {
@@ -157,6 +159,33 @@ export class ForgeConfluenceTransport implements ConfluenceTransport {
       status: b.status,
       versionNumber: b.version.number,
       bodyHash: hashContent(storage),
+      ...(typeof b._links?.webui === 'string' ? { webUiPath: b._links.webui } : {}),
+    };
+  }
+
+  async publishPage(spaceId: string, title: string, storageHtml: string): Promise<{ readonly id: string; readonly title: string; readonly webUiPath?: string }> {
+    const sid = spaceId.trim();
+    const t = title.trim();
+    if (!/^\d{1,20}$/.test(sid)) throw new IntegrationTransportError('Invalid Confluence spaceId (must be numeric id).', false);
+    if (!t) throw new IntegrationTransportError('Confluence page title is required.', false);
+    const res = await this.request('/wiki/api/v2/pages', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        spaceId: sid,
+        status: 'current',
+        title: t,
+        body: { representation: 'storage', value: storageHtml },
+      }),
+    });
+    if (!res.ok) throw await failure('Confluence publish page', res);
+    const b = (await res.json()) as { id?: unknown; title?: unknown; _links?: { webui?: unknown } };
+    if (typeof b.id !== 'string' || typeof b.title !== 'string') {
+      throw new IntegrationTransportError('Confluence publish page: unexpected response shape.', false);
+    }
+    return {
+      id: b.id,
+      title: b.title,
       ...(typeof b._links?.webui === 'string' ? { webUiPath: b._links.webui } : {}),
     };
   }
