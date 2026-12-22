@@ -871,3 +871,56 @@ test('Historical batches (csv:D05_OPEN_PO / csv:D06_SALES_DEMAND): SOURCE scope 
   assert.equal((await resolveD05ReceiptConfirmation(reg, T, poPos.sourceId)).confirmed, true);
   assert.equal(snap.data.d05Interpretations?.[0]?.value, 'REMAINING_UNINVOICED_COMMITMENT');
 });
+
+test('M17 reconcileSubmitted: syncs M05 SUBMITTED with M17 DRAFT -> SUBMITTED -> EVALUATING -> REVIEW; infeasible decision rejects & reopens cleanly', async () => {
+  const g = await buildGovernance();
+  // Create & submit in M05 only (simulating unsynced SUBMITTED decision with no M17 record)
+  const dDraft = await g.decisions.createOrUpdateDraft(maker, {
+    decisionId: 'DEC-SYNC', typeKey: 'procurement', title: 'Buy RM-001', objective: 'Cover demand',
+    departmentId: 'PROC', snapshotId: 'snap-1', sku: 'RM-001', supplierId: 'SUP1',
+    quantity: '10', unit: 'EA', unitPriceMinor: 1_000_000, currency: 'INR',
+    deliveryDate: '2026-12-20', locationId: 'WH1',
+    payments: [{ date: '2026-12-22', amountMinor: 10_000_000 }], evidenceIds: ['EV-1'],
+  });
+  assert.equal(dDraft.ok, true, JSON.stringify(dDraft));
+  const dSub = await g.decisions.submitDecision(maker, 'DEC-SYNC', dDraft.data.recordVersion);
+  assert.equal(dSub.ok, true, JSON.stringify(dSub));
+  const v = dSub.data.recordVersion;
+  assert.equal((await g.lifecycle.getState(maker, 'DEC-SYNC')).code, 'NOT_FOUND');
+
+  // Cannot reconcile a DRAFT decision (or wrong version)
+  assert.equal((await g.lifecycle.reconcileSubmitted(maker, 'DEC-SYNC', v + 1)).code, 'CONFLICT');
+
+  // Maker reconciles M05 SUBMITTED -> M17 SUBMITTED
+  const r1 = await g.lifecycle.reconcileSubmitted(maker, 'DEC-SYNC', v);
+  assert.equal(r1.ok, true, JSON.stringify(r1));
+  assert.equal(r1.data.stage, 'SUBMITTED');
+
+  // Record failed controls via real ControlsService (infeasible negative path)
+  g.collisionReports.set(`DEC-SYNC:v${v}`, { ...FEASIBLE_COLLISION_REPORT, combinedFeasible: false, combinedCashGapMinor: 10_000_000 });
+  const ctlRes = await g.controls.evaluateAndRecord(checker, 'DEC-SYNC', v);
+  assert.equal(ctlRes.ok, true, JSON.stringify(ctlRes));
+  assert.equal(ctlRes.data.report.overallCleared, false);
+
+  // Maker reconciling cannot enter REVIEW (maker != checker) -> stops at EVALUATING
+  const r2 = await g.lifecycle.reconcileSubmitted(maker, 'DEC-SYNC', v, true);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.data.stage, 'EVALUATING');
+
+  // Independent CHECKER reconciling advances EVALUATING -> REVIEW
+  const r3 = await g.lifecycle.reconcileSubmitted(checker, 'DEC-SYNC', v, true);
+  assert.equal(r3.ok, true);
+  assert.equal(r3.data.stage, 'REVIEW');
+
+  // Infeasible decision cannot be cleared by Checker (HARD control safeguard preserved)
+  const chk = await g.approvals.recordCheck(checker, { decisionId: 'DEC-SYNC', decisionVersion: v, expiresAt: '2027-01-01T00:00:00.000Z' });
+  assert.equal(chk.code, 'CONFLICT');
+
+  // Checker rejects infeasible decision in M17 (REVIEW -> REJECTED) and Maker reopens (REJECTED -> DRAFT)
+  const rej = await g.lifecycle.transition(checker, { decisionId: 'DEC-SYNC', decisionVersion: v, targetStage: 'REJECTED', reason: 'Cash collision' }, r3.data.recordVersion);
+  assert.equal(rej.ok, true, JSON.stringify(rej));
+  assert.equal(rej.data.stage, 'REJECTED');
+  const reopen = await g.lifecycle.transition(maker, { decisionId: 'DEC-SYNC', decisionVersion: v, targetStage: 'DRAFT', reason: 'Revise quantity' }, rej.data.recordVersion);
+  assert.equal(reopen.ok, true, JSON.stringify(reopen));
+  assert.equal(reopen.data.stage, 'DRAFT');
+});

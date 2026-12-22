@@ -1179,7 +1179,7 @@ function decisionWorkspacePanel(): HTMLElement {
     submitArm.disarm();
     void (async () => {
       submitBtn.disabled = true;
-      const res = await call({ resolver: 'submitDecision', kind: 'write', idempotent: true }, { decisionId: did, decisionVersion: ver, idempotencyKey: keys.keyFor('submitDecision', { decisionId: did, decisionVersion: ver }) });
+      const res = await call({ resolver: 'submitDecision', kind: 'write', idempotent: true }, { decisionId: did, expectedVersion: ver, idempotencyKey: keys.keyFor('submitDecision', { decisionId: did, expectedVersion: ver }) });
       submitBtn.disabled = false;
       out.replaceChildren(renderResult(res, hooks()));
       void refreshRibbon();
@@ -1222,6 +1222,163 @@ function decisionWorkspacePanel(): HTMLElement {
   );
 }
 
+// ------------------------------------------------------------------------------ guided approval & lifecycle workspace
+function approvalWorkspacePanel(): HTMLElement {
+  const host = el('div', { class: 'table-wrap' }, el('div', { class: 'muted' }, 'Select or load a decision to view its approval & lifecycle state…'));
+  const out = el('div', { class: 'result', 'aria-live': 'polite' });
+  const decInput = el('input', { type: 'text', value: ctx.decisionId ?? '', list: 'dl-decisions', placeholder: 'Decision id', 'data-ctx': 'decisionId' }) as HTMLInputElement;
+  const expiresInput = el('input', { type: 'datetime-local' }) as HTMLInputElement;
+  const reasonInput = el('input', { type: 'text', placeholder: 'Reason (required for reject / return)', autocomplete: 'off' }) as HTMLInputElement;
+  const loadBtn = el('button', { class: 'secondary', type: 'button' }, 'Refresh state');
+  const actionsRow = el('div', { class: 'row' });
+
+  async function refreshState(): Promise<void> {
+    const did = decInput.value.trim() || ctx.decisionId;
+    if (!did) {
+      host.replaceChildren(el('div', { class: 'muted' }, 'Enter or select a Decision id above.'));
+      actionsRow.replaceChildren();
+      return;
+    }
+    const res = await call({ resolver: 'getApprovalWorkspaceState', kind: 'read' }, { decisionId: did });
+    if (!res.ok || !res.data) {
+      host.replaceChildren(renderFailure(res));
+      actionsRow.replaceChildren();
+      return;
+    }
+    const st = res.data as {
+      decision: { decisionId: string; recordVersion: number; status: string; title: string; quantity: string; unitPriceMinor: number; currency: string };
+      lifecycle: { stage: string; recordVersion: number; decisionVersion: number } | null;
+      analysis: { analysisId: string; status: string; steps: { step: string; status: string; reasons: string[]; output?: Record<string, unknown> }[] } | null;
+      controls: { recordVersion: number; report: { overallCleared: boolean; checks: { controlKey: string; severity: string; passed: boolean; message: string }[] } } | null;
+      approval: { recordVersion: number; status: string; expiresAt: string; checkerActorId: string } | null;
+      routing: { eligibleApprovers?: { actorId: string; limitMinor?: string }[]; reason?: string } | null;
+      reservation: { reservationId: string; recordVersion: number; status: string; activeHeldMinor: number; validUntil: string } | null;
+      actor: { actorAccountId: string; roles: string[]; isMaker: boolean };
+      needsReconciliation: boolean;
+      defaultExpiresAt: string;
+    };
+    if (!expiresInput.value && st.defaultExpiresAt) expiresInput.value = st.defaultExpiresAt;
+    setContext({ decisionId: st.decision.decisionId, decisionVersion: st.decision.recordVersion });
+
+    const stage = st.lifecycle?.stage ?? 'DRAFT';
+    const lcVer = st.lifecycle?.recordVersion ?? 0;
+    const decVer = st.decision.recordVersion;
+    const cashStep = st.analysis?.steps.find((s) => s.step === 'cash');
+    const colStep = st.analysis?.steps.find((s) => s.step === 'collision');
+    const repStep = st.analysis?.steps.find((s) => s.step === 'repair');
+    const colOut = colStep?.output as { combinedFeasible?: boolean; combinedCashGapMinor?: number; combinedBudgetGapMinor?: number } | undefined;
+    const repOut = repStep?.output as { rankedFeasible?: { newQuantity: number; totalCostMinor: number }[] } | undefined;
+    const failedHard = (st.controls?.report.checks ?? []).filter((c) => !c.passed && c.severity === 'HARD');
+
+    const statusLines: HTMLElement[] = [
+      el('div', {}, el('strong', {}, `${st.decision.decisionId} v${decVer}`), ` · M05: ${st.decision.status} · M17 Lifecycle: ${stage} (v${lcVer}) · Role: ${st.actor.isMaker ? 'MAKER' : st.actor.roles.join(', ')}`),
+    ];
+    if (st.analysis) {
+      const cashFeas = (cashStep?.output as { feasibility?: string } | undefined)?.feasibility ?? cashStep?.status ?? 'UNKNOWN';
+      const feasibleText = colOut?.combinedFeasible === false ? 'Analysis completed — decision not financially feasible.' : `Analysis ${st.analysis.status} (Cash: ${cashFeas})`;
+      statusLines.push(el('div', { class: colOut?.combinedFeasible === false ? 'flag' : '' }, feasibleText));
+      if (colOut && colOut.combinedFeasible === false) {
+        statusLines.push(el('div', { class: 'muted' }, `Financial gap — Cash: ${(colOut.combinedCashGapMinor ?? 0) / 100} ${st.decision.currency}, Budget: ${(colOut.combinedBudgetGapMinor ?? 0) / 100} ${st.decision.currency}`));
+      }
+      if (repOut?.rankedFeasible && repOut.rankedFeasible.length > 0) {
+        statusLines.push(el('div', {}, `Available repair alternatives (M12): ${repOut.rankedFeasible.slice(0, 3).map((r) => `qty ${r.newQuantity} (${r.totalCostMinor / 100} ${st.decision.currency})`).join(', ')}`));
+      }
+    } else {
+      statusLines.push(el('div', { class: 'flag' }, 'Analysis not yet run for this decision version.'));
+    }
+    if (st.controls) {
+      statusLines.push(el('div', { class: st.controls.report.overallCleared ? '' : 'flag' }, st.controls.report.overallCleared ? 'Internal controls evaluated — cleared.' : `Internal controls evaluated — clearance denied (${failedHard.map((c) => `${c.controlKey}: ${c.message}`).join('; ')}).`));
+    } else {
+      statusLines.push(el('div', { class: 'muted' }, 'Internal controls not yet evaluated for this version.'));
+    }
+    if (st.approval) {
+      statusLines.push(el('div', {}, `Approval: ${st.approval.status} (v${st.approval.recordVersion}, expires ${st.approval.expiresAt})${st.routing?.eligibleApprovers?.length ? ` · Eligible approvers: ${st.routing.eligibleApprovers.map((a) => a.actorId).join(', ')}` : ''}`));
+    } else {
+      statusLines.push(el('div', { class: 'muted' }, st.controls && !st.controls.report.overallCleared ? 'Approval blocked — HARD financial control failed. Next permitted action: Reject or Return for revision.' : 'Approval history retrieved — no approval records for this version.'));
+    }
+    if (st.reservation) {
+      statusLines.push(el('div', {}, `Reservation ${st.reservation.reservationId}: ${st.reservation.status} (v${st.reservation.recordVersion}, held ${st.reservation.activeHeldMinor / 100} ${st.decision.currency})`));
+    }
+    host.replaceChildren(...statusLines);
+
+    const btns: HTMLElement[] = [];
+    const runAction = async (op: { resolver: string; kind: 'write'; idempotent?: boolean }, payload: Record<string, unknown>) => {
+      const r = await call(op, payload);
+      out.replaceChildren(renderResult(r, hooks()));
+      await refreshState();
+      void refreshRibbon();
+    };
+
+    if (st.needsReconciliation) {
+      const b = el('button', { class: 'primary', type: 'button' }, 'Reconcile lifecycle (sync M17 with M05)');
+      b.addEventListener('click', () => void runAction({ resolver: 'reconcileLifecycle', kind: 'write' }, { decisionId: st.decision.decisionId, decisionVersion: decVer }));
+      btns.push(b);
+    }
+    if (st.decision.status === 'DRAFT') {
+      const b = el('button', { class: 'primary governance', type: 'button' }, 'Submit decision');
+      b.addEventListener('click', () => void runAction({ resolver: 'submitDecision', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, expectedVersion: decVer, idempotencyKey: keys.keyFor('submitDecision', { decisionId: st.decision.decisionId, expectedVersion: decVer }) }));
+      btns.push(b);
+    }
+    if (st.decision.status === 'SUBMITTED' && !st.analysis) {
+      const b = el('button', { class: 'primary', type: 'button' }, 'Run analysis');
+      b.addEventListener('click', () => void runAction({ resolver: 'runAnalysis', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, decisionVersion: decVer, scenarioIds: [], idempotencyKey: keys.keyFor('runAnalysis', { decisionId: st.decision.decisionId, decisionVersion: decVer }) }));
+      btns.push(b);
+    }
+    if (st.decision.status === 'SUBMITTED' && st.analysis && !st.controls) {
+      const b = el('button', { class: 'primary', type: 'button' }, 'Evaluate internal controls');
+      b.addEventListener('click', () => void runAction({ resolver: 'evaluateControls', kind: 'write' }, { decisionId: st.decision.decisionId, decisionVersion: decVer }));
+      btns.push(b);
+    }
+    if (st.controls?.report.overallCleared && stage === 'REVIEW' && !st.approval && !st.actor.isMaker) {
+      const b = el('button', { class: 'primary governance', type: 'button' }, 'Record checker review');
+      b.addEventListener('click', () => {
+        const expIso = expiresInput.value ? new Date(expiresInput.value).toISOString() : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+        void runAction({ resolver: 'recordApprovalCheck', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, decisionVersion: decVer, expiresAt: expIso, idempotencyKey: keys.keyFor('recordApprovalCheck', { decisionId: st.decision.decisionId, decisionVersion: decVer }) });
+      });
+      btns.push(b);
+    }
+    if (st.approval?.status === 'PENDING_APPROVAL' && !st.actor.isMaker) {
+      const b = el('button', { class: 'primary governance', type: 'button' }, 'Approve decision');
+      b.addEventListener('click', () => void runAction({ resolver: 'approveDecision', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, decisionVersion: decVer, expectedVersion: st.approval!.recordVersion, idempotencyKey: keys.keyFor('approveDecision', { decisionId: st.decision.decisionId, decisionVersion: decVer }) }));
+      btns.push(b);
+    }
+    if ((stage === 'EVALUATING' || stage === 'REVIEW' || stage === 'PENDING_APPROVAL') && !st.actor.isMaker) {
+      const b = el('button', { class: 'secondary', type: 'button' }, 'Reject / return for revision');
+      b.addEventListener('click', () => {
+        const reason = reasonInput.value.trim() || 'Rejected due to failed controls / financial collision; revise and resubmit.';
+        if (st.approval && (st.approval.status === 'PENDING_APPROVAL' || st.approval.status === 'APPROVED_PENDING_RESERVE')) {
+          void runAction({ resolver: 'rejectDecision', kind: 'write' }, { decisionId: st.decision.decisionId, decisionVersion: decVer, reason, expectedVersion: st.approval.recordVersion });
+        } else {
+          void runAction({ resolver: 'transitionLifecycle', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, decisionVersion: decVer, targetStage: 'REJECTED', reason, expectedVersion: lcVer, idempotencyKey: keys.keyFor('transitionLifecycle', { decisionId: st.decision.decisionId, targetStage: 'REJECTED', expectedVersion: lcVer }) });
+        }
+      });
+      btns.push(b);
+    }
+    if (stage === 'REJECTED') {
+      const b = el('button', { class: 'secondary', type: 'button' }, 'Reopen as Draft (revise)');
+      b.addEventListener('click', () => void runAction({ resolver: 'transitionLifecycle', kind: 'write', idempotent: true }, { decisionId: st.decision.decisionId, decisionVersion: decVer, targetStage: 'DRAFT', reason: reasonInput.value.trim() || 'Reopened for revision', expectedVersion: lcVer, idempotencyKey: keys.keyFor('transitionLifecycle', { decisionId: st.decision.decisionId, targetStage: 'DRAFT', expectedVersion: lcVer }) }));
+      btns.push(b);
+    }
+    actionsRow.replaceChildren(...btns);
+  }
+
+  loadBtn.addEventListener('click', () => { void refreshState(); });
+  decInput.addEventListener('change', () => { void refreshState(); });
+  void refreshState();
+
+  return el(
+    'article',
+    { class: 'op-card', id: 'approval-workspace' },
+    el('header', {}, el('h4', {}, 'Guided Approval, Controls & Lifecycle Workspace'), el('span', { class: 'badge write' }, 'Auto-versioned')),
+    el('p', { class: 'muted' }, 'Shows current M05/M17/M13/M15/M16 state, failed controls or repair options, and the exact next permitted actions with automatic record versions.'),
+    el('div', { class: 'row' }, el('label', { class: 'field' }, el('span', {}, 'Decision id'), decInput), el('label', { class: 'field' }, el('span', {}, 'Check expires at (for Checker review)'), expiresInput), el('label', { class: 'field' }, el('span', {}, 'Reason (for reject / return)'), reasonInput)),
+    el('div', { class: 'row' }, loadBtn),
+    host,
+    actionsRow,
+    out,
+  );
+}
+
 // ------------------------------------------------------------------------------ navigation
 function showGroup(group: GroupKey | 'HOME'): void {
   document.querySelectorAll<HTMLButtonElement>('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset['group'] === group));
@@ -1252,6 +1409,7 @@ function showGroup(group: GroupKey | 'HOME'): void {
       group === 'INPUTS' && s === 'Configuration' ? configurationWizardPanel() : null,
       group === 'INPUTS' && s === 'Data batches' ? csvIngestionWizardPanel() : null,
       group === 'DECISION' && s === 'Decisions' ? decisionWorkspacePanel() : null,
+      group === 'APPROVAL' && s === 'Controls' ? approvalWorkspacePanel() : null,
       el('div', { class: 'op-grid' }, ...ops.filter((o) => o.section === s).map(operationCard)),
     )),
   );

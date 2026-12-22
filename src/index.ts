@@ -25,7 +25,7 @@ import { CashObligationRecord, CashObligationService, NoAdditionalObligationsRec
 import { PolicyService, PolicyVersionRecord } from './services/m04-policies';
 import { activationModeReader, resolveForecastSettings, resolveReservationValidityEnd, resolveRevalidationTolerance, settingRefOf, twinSettingsReader, PolicyEpochRecord, StorePolicyEpochReader, ParameterChangeEvent, ParameterRegistryService, ParameterScope, ParameterSettingRecord, ParameterValue } from './services/m04-parameters';
 import { DecisionPassportService, PassportAuditEvent } from './services/m23-passport';
-import { DecisionIntakeService, DecisionVersionRecord, LandedCost, PaymentScheduleItem } from './services/m05-decision-intake';
+import { DecisionIntakeService, DecisionVersionRecord, LandedCost, PaymentScheduleItem, decisionMakerIds } from './services/m05-decision-intake';
 import { ControlEvaluationRecord, ControlsService } from './services/m13-controls';
 import { CounterpartyExposureService } from './services/m13-counterparty-exposure';
 import { DecisionLinkRecord, DecisionLinkService } from './services/m05-decision-links';
@@ -725,17 +725,26 @@ defineAuthed('recordDecisionRevalidation', async (auth, p) =>
 );
 
 // ---- Analysis pipeline (Workstream G) ----
-defineAuthed('runAnalysis', async (auth, p) =>
-  analysisPipeline.runAnalysis(
+defineAuthed('runAnalysis', async (auth, p) => {
+  const decisionId = requiredString(p, 'decisionId');
+  const decisionVersion = requiredInt(p, 'decisionVersion');
+  const res = await analysisPipeline.runAnalysis(
     auth,
     {
-      decisionId: requiredString(p, 'decisionId'),
-      decisionVersion: requiredInt(p, 'decisionVersion'),
+      decisionId,
+      decisionVersion,
       scenarioIds: Array.isArray(p?.scenarioIds) ? (p.scenarioIds as unknown[]).map(String) : [],
     },
     optionalString(p, 'idempotencyKey'),
-  ),
-);
+  );
+  if (res.ok) {
+    const d = await decisionService.getDecision(auth, decisionId);
+    if (d.ok && d.data.status === 'SUBMITTED' && d.data.recordVersion === decisionVersion) {
+      await lifecycleService.reconcileSubmitted(auth, decisionId, decisionVersion, true);
+    }
+  }
+  return res;
+});
 defineAuthed('getAnalysis', async (auth, p) => analysisPipeline.getAnalysis(auth, requiredString(p, 'analysisId')));
 defineAuthed('getLatestAnalysis', async (auth, p) => analysisPipeline.getLatestAnalysis(auth, requiredString(p, 'decisionId'), requiredInt(p, 'decisionVersion')));
 defineAuthed('listAnalyses', async (auth, p) => analysisPipeline.listAnalyses(auth, requiredString(p, 'decisionId'), requiredInt(p, 'decisionVersion')));
@@ -1055,7 +1064,12 @@ defineAuthed('getBusinessRuleHistory', async (auth, p) => ruleRegistry.getHistor
 defineAuthed('listDecisions', async (auth) => decisionService.listDecisions(auth));
 defineAuthed('getDecision', async (auth, p) => decisionService.getDecision(auth, requiredString(p, 'decisionId')));
 defineAuthed('getDecisionVersion', async (auth, p) => decisionService.getVersion(auth, requiredString(p, 'decisionId'), requiredInt(p, 'version')));
-defineAuthed('submitDecision', async (auth, p) => decisionService.submitDecision(auth, requiredString(p, 'decisionId'), requiredInt(p, 'expectedVersion'), optionalString(p, 'idempotencyKey')));
+defineAuthed('submitDecision', async (auth, p) => {
+  const decisionId = requiredString(p, 'decisionId');
+  const res = await decisionService.submitDecision(auth, decisionId, requiredInt(p, 'expectedVersion'), optionalString(p, 'idempotencyKey'));
+  if (res.ok) await lifecycleService.reconcileSubmitted(auth, decisionId, res.data.recordVersion);
+  return res;
+});
 defineAuthed('listScenarios', async (auth, p) => scenarioService.listScenarios(auth, optionalString(p, 'decisionId')));
 defineAuthed('getScenario', async (auth, p) => scenarioService.getScenario(auth, requiredString(p, 'scenarioId')));
 defineAuthed('saveScenario', async (auth, p) =>
@@ -1076,7 +1090,58 @@ defineAuthed('saveScenario', async (auth, p) =>
 );
 
 // ---- Controls, approvals and authority (M13 / M15) ----
-defineAuthed('evaluateControls', async (auth, p) => controlsService.evaluateAndRecord(auth, requiredString(p, 'decisionId'), requiredInt(p, 'decisionVersion')));
+defineAuthed('evaluateControls', async (auth, p) => {
+  const decisionId = requiredString(p, 'decisionId');
+  const decisionVersion = requiredInt(p, 'decisionVersion');
+  const res = await controlsService.evaluateAndRecord(auth, decisionId, decisionVersion);
+  if (res.ok) await lifecycleService.reconcileSubmitted(auth, decisionId, decisionVersion, true);
+  return res;
+});
+defineAuthed('reconcileLifecycle', async (auth, p) => {
+  const decisionId = requiredString(p, 'decisionId');
+  const decisionVersion = requiredInt(p, 'decisionVersion');
+  const latest = await analysisPipeline.getLatestAnalysis(auth, decisionId, decisionVersion);
+  return lifecycleService.reconcileSubmitted(auth, decisionId, decisionVersion, latest.ok && latest.data !== null);
+});
+defineAuthed('getApprovalWorkspaceState', async (auth, p) => {
+  const traceId = newTraceId();
+  const decisionId = requiredString(p, 'decisionId');
+  const decRes = await decisionService.getDecision(auth, decisionId);
+  if (!decRes.ok) return decRes;
+  const d = decRes.data;
+  const ver = d.recordVersion;
+  const [lcRes, latestRes, controls, apprRes, resvRes] = await Promise.all([
+    lifecycleService.getState(auth, decisionId),
+    analysisPipeline.getLatestAnalysis(auth, decisionId, ver),
+    controlsService.getEvaluation(auth.tenantId, decisionId, ver),
+    approvalService.getRecord(auth, decisionId, ver),
+    reservationService.getDecisionReservation(auth, decisionId, ver),
+  ]);
+  const lifecycle = lcRes.ok ? lcRes.data : null;
+  const latestAnalysis = latestRes.ok ? latestRes.data : null;
+  const approval = apprRes.ok ? apprRes.data : null;
+  const routingRes = approval ? await approvalService.getApprovalRouting(auth, decisionId, ver) : null;
+  const isMaker = decisionMakerIds(d).includes(auth.actorAccountId);
+  const needsReconciliation = d.status === 'SUBMITTED' && (!lifecycle || lifecycle.stage === 'DRAFT' || (lifecycle.stage === 'SUBMITTED' && latestAnalysis !== null));
+  const defaultExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16);
+  return {
+    ok: true,
+    data: {
+      decision: d,
+      lifecycle,
+      analysis: latestAnalysis,
+      controls,
+      approval,
+      routing: routingRes && routingRes.ok ? routingRes.data : null,
+      reservation: resvRes.ok ? resvRes.data : null,
+      actor: { actorAccountId: auth.actorAccountId, roles: auth.roles, isMaker },
+      needsReconciliation,
+      defaultExpiresAt,
+    },
+    version: 1,
+    traceId,
+  };
+});
 defineAuthed('getApprovalRecord', async (auth, p) => approvalService.getRecord(auth, requiredString(p, 'decisionId'), requiredInt(p, 'decisionVersion')));
 defineAuthed('getApprovalHistory', async (auth, p) => approvalService.getHistory(auth, requiredString(p, 'decisionId'), requiredInt(p, 'decisionVersion')));
 defineAuthed('getApprovalRouting', async (auth, p) => approvalService.getApprovalRouting(auth, requiredString(p, 'decisionId'), requiredInt(p, 'decisionVersion')));

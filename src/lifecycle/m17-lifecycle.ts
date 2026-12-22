@@ -229,6 +229,92 @@ export class DecisionLifecycleService {
     }
   }
 
+  /**
+   * Idempotently reconciles M17 lifecycle state with an already-submitted M05 decision version
+   * (e.g. if M05 was submitted without advancing M17 from DRAFT, or after controls are evaluated).
+   * Preserves all historical transitions and maker-checker independence.
+   */
+  async reconcileSubmitted(
+    authInput: Partial<TenantContext> | undefined,
+    decisionId: string,
+    decisionVersion: number,
+    hasAnalysis = false,
+  ): Promise<Result<DecisionLifecycleRecord>> {
+    const traceId = newTraceId();
+    try {
+      const auth = requireAuthenticatedContext(authInput);
+      requireAnyRole(auth, ['MAKER', 'CHECKER', 'APPROVER']);
+      const decision = await this.deps.decisions.getDecision(auth.tenantId, decisionId);
+      if (!decision) return errResult('NOT_FOUND', [{ field: 'decisionId', message: 'Decision not found.' }], traceId);
+      if (decision.recordVersion !== decisionVersion || decision.status !== 'SUBMITTED') {
+        return errResult('CONFLICT', [{ field: 'decisionVersion', message: `Decision ${decisionId} v${decisionVersion} is not currently SUBMITTED.` }], traceId);
+      }
+
+      const makerActorIds = decisionMakerIds(decision);
+      const isMaker = makerActorIds.includes(auth.actorAccountId);
+      const epoch = await this.deps.policyEpoch.currentEpoch(auth.tenantId);
+      const ctl = await this.deps.controls.getEvaluation(auth.tenantId, decisionId, decisionVersion);
+      let rec = await this.store.get(auth.tenantId, decisionId);
+
+      // Step 1: Ensure M17 is at least SUBMITTED if M05 is SUBMITTED at this version
+      if (!rec || rec.stage === 'DRAFT' || ((rec.stage === 'REJECTED' || rec.stage === 'EXPIRED') && rec.decisionVersion < decisionVersion)) {
+        const fromStage: LifecycleStage = rec?.stage ?? 'DRAFT';
+        const expected = rec?.recordVersion ?? 0;
+        const next: DecisionLifecycleRecord = {
+          tenantId: auth.tenantId,
+          id: decisionId,
+          schemaVersion: 1,
+          recordVersion: expected + 1,
+          createdAt: this.now(),
+          actorId: auth.actorAccountId,
+          sourceRef: 'm17:reconcile',
+          decisionId,
+          decisionVersion,
+          stage: 'SUBMITTED',
+          makerActorIds,
+          externalJiraSyncState: rec?.externalJiraSyncState ?? 'NONE',
+          validatedPolicyEpoch: epoch,
+        };
+        await this.saveWithHistory(auth, next, expected, fromStage, 'Reconciled lifecycle with submitted decision (M05).');
+        rec = next;
+      }
+
+      // Step 2: Advance SUBMITTED -> EVALUATING if analysis or controls exist
+      if (rec.stage === 'SUBMITTED' && rec.decisionVersion === decisionVersion && (hasAnalysis || ctl !== null)) {
+        const next: DecisionLifecycleRecord = {
+          ...rec,
+          recordVersion: rec.recordVersion + 1,
+          createdAt: this.now(),
+          actorId: auth.actorAccountId,
+          sourceRef: 'm17:reconcile',
+          stage: 'EVALUATING',
+          validatedPolicyEpoch: epoch,
+        };
+        await this.saveWithHistory(auth, next, rec.recordVersion, 'SUBMITTED', 'Analysis / controls initiated.');
+        rec = next;
+      }
+
+      // Step 3: Advance EVALUATING -> REVIEW if controls are evaluated and actor is an independent CHECKER
+      if (rec.stage === 'EVALUATING' && rec.decisionVersion === decisionVersion && ctl !== null && !isMaker && auth.roles.includes('CHECKER')) {
+        const next: DecisionLifecycleRecord = {
+          ...rec,
+          recordVersion: rec.recordVersion + 1,
+          createdAt: this.now(),
+          actorId: auth.actorAccountId,
+          sourceRef: 'm17:reconcile',
+          stage: 'REVIEW',
+          validatedPolicyEpoch: epoch,
+        };
+        await this.saveWithHistory(auth, next, rec.recordVersion, 'EVALUATING', 'Controls evaluated; ready for independent review.');
+        rec = next;
+      }
+
+      return okResult(rec, rec.recordVersion, traceId);
+    } catch (err) {
+      return errorToResult(err, traceId);
+    }
+  }
+
   async transition(
     authInput: Partial<TenantContext> | undefined,
     input: { readonly decisionId: string; readonly decisionVersion: number; readonly targetStage: LifecycleStage; readonly reason?: string },

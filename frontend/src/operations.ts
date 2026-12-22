@@ -246,6 +246,8 @@ export const OPERATIONS: readonly OperationSpec[] = [
 
   // ---------------------------------------------------------------- APPROVAL
   { resolver: 'evaluateControls', title: 'Evaluate internal controls', group: 'APPROVAL', section: 'Controls', kind: 'write', fields: [DEC, VER] },
+  { resolver: 'getApprovalWorkspaceState', title: 'Approval workspace state', group: 'APPROVAL', section: 'Controls', kind: 'read', fields: [DEC] },
+  { resolver: 'reconcileLifecycle', title: 'Reconcile lifecycle with submitted decision', group: 'APPROVAL', section: 'Controls', kind: 'write', fields: [DEC, VER] },
 
   { resolver: 'getApprovalRecord', title: 'Approval record', group: 'APPROVAL', section: 'Approval', kind: 'read', fields: [DEC, VER] },
   { resolver: 'getApprovalRouting', title: 'Who can approve, and why', group: 'APPROVAL', section: 'Approval', kind: 'read', fields: [DEC, VER] },
